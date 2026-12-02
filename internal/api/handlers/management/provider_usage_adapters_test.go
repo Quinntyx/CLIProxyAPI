@@ -1,8 +1,13 @@
 package management
 
 import (
+	"context"
+	"fmt"
 	"testing"
+	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/tidwall/gjson"
 )
 
@@ -74,5 +79,30 @@ func TestMistralBudgetWindow(t *testing.T) {
 				t.Fatalf("window = %+v", window)
 			}
 		})
+	}
+}
+
+func TestClaudeUsageFallsBackToPassiveWindowsWithoutOAuthToken(t *testing.T) {
+	now := time.Now()
+	manager := coreauth.NewManager(nil, nil, nil)
+	auth := &coreauth.Auth{ID: "claude-api-key", Provider: "claude", Attributes: map[string]string{"api_key": "sk-test"}, Quota: coreauth.QuotaState{
+		ObservedAt: now,
+		Signals: map[string]string{
+			"Anthropic-Ratelimit-Unified-5h-Utilization": "0.25",
+			"Anthropic-Ratelimit-Unified-5h-Reset":       fmt.Sprint(now.Add(time.Hour).Unix()),
+		},
+	}}
+	if _, err := manager.Register(context.Background(), auth); err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{}, manager)
+	provider := &configuredProvider{id: "claude", providerKey: "claude"}
+	adapter := provider.usageAdapter()
+	if adapter == nil {
+		t.Fatal("claude has no usage adapter")
+	}
+	got := adapter(context.Background(), h, provider, auth, now)
+	if got.Status != usageStatusOK || len(got.Windows) != 1 || got.Windows[0].ID != "five-hour" || *got.Windows[0].UsedPercent != 25 {
+		t.Fatalf("account = %+v", got)
 	}
 }
