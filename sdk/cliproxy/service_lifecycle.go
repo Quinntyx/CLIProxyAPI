@@ -57,6 +57,8 @@ func (s *Service) Run(ctx context.Context) error {
 	usage.StartDefault(ctx)
 	stopBurnController := coreauth.StartBurnController(ctx, s.cfg.Routing.BurnDeadline, s.coreManager.List, s.coreManager.ReconcilePolledQuota)
 	defer stopBurnController()
+	stopClaudeUsagePoller := coreauth.StartClaudeUsagePoller(ctx, s.coreManager)
+	defer stopClaudeUsagePoller()
 	homeEnabled := s.cfg != nil && s.cfg.Home.Enabled
 	if homeEnabled {
 		forceHomeRuntimeConfig(s.cfg)

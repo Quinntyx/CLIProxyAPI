@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -24,6 +25,9 @@ const maxUsageResponseBytes = 1 << 20
 // matched by their base-url host, or by provider id for proxied endpoints.
 func (p *configuredProvider) usageAdapter() usageAdapter {
 	if p.compat == nil {
+		if p.providerKey == "claude" {
+			return claudeUsage
+		}
 		if coreauth.ProviderSupportsQuotaWindows(p.providerKey) {
 			return nativeQuotaUsage
 		}
@@ -272,6 +276,37 @@ func openRouterUsage(ctx context.Context, h *Handler, provider *configuredProvid
 			window := ProviderUsageWindow{ID: "credits", Label: "Account credits", Used: used, Remaining: floatPtr(*total - *used), Unit: "usd"}
 			account.Windows = append(account.Windows, window)
 		}
+	}
+	return finishUsageAccount(account)
+}
+
+// claudeUsage reads the Claude subscription windows, including model-scoped
+// weekly limits, through the auth manager's cached usage read. Credentials
+// without an OAuth token, or a failed read, fall back to passive observations.
+func claudeUsage(ctx context.Context, h *Handler, provider *configuredProvider, auth *coreauth.Auth, now time.Time) ProviderUsageAccount {
+	h.mu.Lock()
+	manager := h.authManager
+	h.mu.Unlock()
+	if manager == nil {
+		return nativeQuotaUsage(ctx, h, provider, auth, now)
+	}
+	usage, err := manager.ClaudeUsage(ctx, auth.ID)
+	if err != nil {
+		if errors.Is(err, coreauth.ErrClaudeUsageUnsupported) {
+			return nativeQuotaUsage(ctx, h, provider, auth, now)
+		}
+		if passive := nativeQuotaUsage(ctx, h, provider, auth, now); passive.Status == usageStatusOK {
+			return passive
+		}
+		return usageFailure(usageStatusError, err.Error())
+	}
+	var account ProviderUsageAccount
+	for _, w := range usage.Windows {
+		window := ProviderUsageWindow{ID: w.ID, Label: w.Label, UsedPercent: floatPtr(w.UsedPercent)}
+		if !w.ResetsAt.IsZero() {
+			window.ResetsAt = w.ResetsAt.UTC().Format(time.RFC3339)
+		}
+		account.Windows = append(account.Windows, window)
 	}
 	return finishUsageAccount(account)
 }

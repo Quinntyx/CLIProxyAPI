@@ -196,6 +196,9 @@ type Manager struct {
 	// Optional HTTP RoundTripper provider injected by host.
 	rtProvider RoundTripperProvider
 
+	// claudeUsage caches reads of Anthropic's OAuth usage endpoint per credential.
+	claudeUsage claudeUsageCache
+
 	// Auto refresh state
 	refreshCancel context.CancelFunc
 	refreshLoop   *authAutoRefreshLoop
