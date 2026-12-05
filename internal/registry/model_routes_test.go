@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
@@ -31,14 +32,15 @@ func TestModelRoutesProjectAvailableAliasesIntoCatalog(t *testing.T) {
 
 	for _, handlerType := range []string{"openai", "claude", "gemini"} {
 		ids := availableIDs(r, handlerType)
-		for _, want := range []string{"my-custom-model", "my-custom-model:fast", "mimo-v2.6-pro"} {
+		for _, want := range []string{"my-custom-model", "mimo-v2.6-pro", "deepseek-v4.1-flash:fast"} {
 			if _, ok := ids[want]; !ok {
 				t.Fatalf("%s catalog missing %q: %v", handlerType, want, ids)
 			}
 		}
-		for _, hidden := range []string{"unavailable-route", "wrong-provider-route"} {
+		// The paired ":fast" alias is a tier of my-custom-model, not a model.
+		for _, hidden := range []string{"my-custom-model:fast", "unavailable-route", "wrong-provider-route"} {
 			if _, ok := ids[hidden]; ok {
-				t.Fatalf("%s catalog lists %q without an available target", handlerType, hidden)
+				t.Fatalf("%s catalog lists %q", handlerType, hidden)
 			}
 		}
 	}
@@ -46,16 +48,72 @@ func TestModelRoutesProjectAvailableAliasesIntoCatalog(t *testing.T) {
 	if openai["my-custom-model"]["object"] != "model" || openai["my-custom-model"]["owned_by"] != "opencode-go" {
 		t.Fatalf("projected entry = %v", openai["my-custom-model"])
 	}
-	for key := range openai["my-custom-model:fast"] {
-		if key == "fast" || key == "speed" || key == "service_tier" {
-			t.Fatalf("colon alias gained speed metadata %q", key)
-		}
+	if got := serviceTierIDs(openai["my-custom-model"]); got != "fast:Fast" {
+		t.Fatalf("my-custom-model service_tiers = %q, want fast:Fast", got)
+	}
+	if _, ok := openai["mimo-v2.6-pro"]["service_tiers"]; ok {
+		t.Fatalf("model without tiers lists service_tiers: %v", openai["mimo-v2.6-pro"])
 	}
 
-	// Targets becoming unavailable remove the alias; the cache must not keep it.
+	// Without an available tier target the base alias stops offering the tier;
+	// the cache must not keep it, and the tier alias stays hidden.
 	r.UnregisterClient("inco-key")
-	if _, ok := availableIDs(r, "openai")["my-custom-model:fast"]; ok {
-		t.Fatal("alias remained listed after its only target was unregistered")
+	openai = availableIDs(r, "openai")
+	if _, ok := openai["my-custom-model"]["service_tiers"]; ok {
+		t.Fatalf("tier remained listed after its only target was unregistered: %v", openai["my-custom-model"])
+	}
+	if _, ok := openai["my-custom-model:fast"]; ok {
+		t.Fatal("paired tier alias listed after its target was unregistered")
+	}
+}
+
+// An unpaired "<alias>:fast" route is an ordinary alias and stays listed.
+func TestModelRoutesUnpairedTierAliasIsListed(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("inco-key", "openai-compatible-inco", []*ModelInfo{{ID: "deepseek-v4.1-flash:fast", Object: "model", OwnedBy: "inco"}})
+	r.SetModelRoutes([]ModelRoute{{Alias: "solo:fast", Targets: []ModelRouteTarget{{Provider: "inco", Model: "deepseek-v4.1-flash:fast"}}}})
+	if _, ok := availableIDs(r, "openai")["solo:fast"]; !ok {
+		t.Fatal("unpaired tier alias hidden")
+	}
+}
+
+func serviceTierIDs(model map[string]any) string {
+	tiers, _ := model["service_tiers"].([]any)
+	parts := make([]string, 0, len(tiers))
+	for _, raw := range tiers {
+		tier, _ := raw.(map[string]any)
+		parts = append(parts, tier["id"].(string)+":"+tier["name"].(string))
+	}
+	return strings.Join(parts, ",")
+}
+
+// Native Codex models list the Codex catalog's tiers and native fast-mode
+// Claude models list fast; a model also served elsewhere lists none, because
+// a request landing on the other provider could not honour the tier.
+func TestNativeModelServiceTiers(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("codex-key", "codex", []*ModelInfo{{ID: "gpt-5.5"}, {ID: "gpt-image-2"}, {ID: "gpt-6-sol"}})
+	r.RegisterClient("claude-key", "claude", []*ModelInfo{{ID: "claude-opus-5"}, {ID: "claude-haiku-4-5-20251001"}})
+	r.RegisterClient("compat-key", "openai-compatible-openrouter", []*ModelInfo{{ID: "gpt-6-sol"}})
+
+	openai := availableIDs(r, "openai")
+	cases := map[string]string{
+		"gpt-5.5":                   "priority:Fast",
+		"gpt-image-2":               "",
+		"gpt-6-sol":                 "",
+		"claude-opus-5":             "fast:Fast",
+		"claude-haiku-4-5-20251001": "",
+	}
+	for id, want := range cases {
+		if got := serviceTierIDs(openai[id]); got != want {
+			t.Fatalf("%s service_tiers = %q, want %q", id, got, want)
+		}
+	}
+	if description, _ := openai["gpt-5.5"]["service_tiers"].([]any)[0].(map[string]any)["description"].(string); description == "" {
+		t.Fatalf("codex tier lost its catalog description: %v", openai["gpt-5.5"])
+	}
+	if _, ok := availableIDs(r, "claude")["claude-opus-5"]["service_tiers"]; ok {
+		t.Fatal("service_tiers leaked into the Claude list form")
 	}
 }
 
@@ -76,5 +134,38 @@ func TestModelRoutesOwnCollidingModelIDs(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("shared-id listed %d times", count)
+	}
+}
+
+// A Codex catalog refresh that adds a tier reaches the cached model list.
+func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
+	original, _ := GetCodexClientModelsSnapshot()
+	t.Cleanup(func() {
+		if _, err := loadCodexClientModelsFromBytes(original, "test-restore"); err != nil {
+			t.Fatalf("restore catalog: %v", err)
+		}
+	})
+	r := newTestModelRegistry()
+	r.RegisterClient("codex-key", "codex", []*ModelInfo{{ID: "gpt-5.5"}})
+	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast" {
+		t.Fatalf("before refresh = %q", got)
+	}
+
+	var catalog map[string]any
+	if err := json.Unmarshal(original, &catalog); err != nil {
+		t.Fatal(err)
+	}
+	for _, raw := range catalog["models"].([]any) {
+		model := raw.(map[string]any)
+		if model["slug"] == "gpt-5.5" {
+			model["service_tiers"] = append(model["service_tiers"].([]any), map[string]any{"id": "ultrafast", "name": "Ultrafast"})
+		}
+	}
+	refreshed, _ := json.Marshal(catalog)
+	if _, err := loadCodexClientModelsFromBytes(refreshed, "test"); err != nil {
+		t.Fatalf("load refreshed catalog: %v", err)
+	}
+	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast,ultrafast:Ultrafast" {
+		t.Fatalf("after refresh = %q", got)
 	}
 }

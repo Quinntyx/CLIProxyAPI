@@ -186,8 +186,41 @@ target; caller request errors and cancellation stop. A streamed response that ha
 produced output is never switched. Responses, usage records, and payload rules keep
 the alias as the requested model, and the alias appears in model catalogs while one
 of its targets is available. Target `params` are applied before `requests.payload`
-rules on OpenAI-compatible providers. Aliases have no special suffixes:
-`model:fast` is an independent route.
+rules on OpenAI-compatible providers.
+
+### Service tiers
+
+A model entry in `/v1/models` and `GET /v8/management/models` lists the speed tiers
+it supports in `service_tiers`, and has no `service_tiers` field when it has none:
+
+```json
+{"id": "deepseek-v4.1-flash-1017", "object": "model", "owned_by": "mistral",
+ "service_tiers": [{"id": "fast", "name": "Fast"}]}
+```
+
+Each tier is `{"id", "name", "description"?}`. Codex models list the tiers of the
+Codex client catalog (`priority`, plus `ultrafast` where the catalog offers it) when
+Codex is the only provider serving them. Claude models with fast mode list `fast`.
+A route alias `X` lists `fast` while a route `X:fast` is also configured and has an
+available target. Such a paired `X:fast` alias, or `X:ultrafast`, is left out of
+both lists but stays routable. An `X:fast` route without an `X` route is an ordinary
+alias.
+
+A request asks for a tier either way:
+
+- slug: `"model": "X:fast"` or `"X:ultrafast"`;
+- body: `service_tier` `fast` or `priority` (Fast), `ultrafast`, or Anthropic
+  `speed: "fast"`. `default`, `auto`, `flex` or no field mean no speed tier.
+
+When both are present and disagree, the slug wins. A slug that is itself a provider
+model id, such as Inco's `deepseek-v4.1-flash:fast`, is that model.
+
+A routed model dispatches a tier to its `X:<tier>` route and falls back to the `X`
+route when that tier has none. Routed requests never carry `service_tier` or `speed`
+to a target. Codex receives `service_tier: "priority"` or `"ultrafast"`, Claude
+receives `speed: "fast"` without `service_tier`, and other OpenAI-compatible
+upstreams receive neither field. Responses and usage records name the base model,
+and usage records the tier as the service tier.
 
 ## OAuth
 

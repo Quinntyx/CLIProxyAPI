@@ -1,0 +1,163 @@
+package registry
+
+import (
+	"encoding/json"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
+)
+
+// claudeFastModeModels are the Claude models Claude Code 2.1.333 prices for
+// fast mode (speed "fast"); other Claude models reject the field.
+var claudeFastModeModels = map[string]struct{}{
+	"claude-opus-4-6":  {},
+	"claude-opus-4-7":  {},
+	"claude-opus-4-8":  {},
+	"claude-opus-5":    {},
+	"claude-opus-5-5":  {},
+	"claude-fable-5-2": {},
+}
+
+// codexServiceTiers caches the Codex client catalog's service tiers per slug
+// for one catalog revision.
+var codexServiceTiers struct {
+	mu       sync.Mutex
+	loaded   bool
+	revision uint64
+	bySlug   map[string][]any
+}
+
+// serviceTierEntry renders one tier in the catalog wire shape
+// {"id", "name", "description"?}.
+func serviceTierEntry(id, name, description string) map[string]any {
+	entry := map[string]any{"id": id, "name": name}
+	if description != "" {
+		entry["description"] = description
+	}
+	return entry
+}
+
+// modelServiceTiers returns the speed tiers a registered model's upstream
+// offers. Tiers are listed only when every provider serving the model honours
+// them, so a request that lands on any of its credentials gets the tier.
+func modelServiceTiers(modelID string, registration *ModelRegistration) []any {
+	if registration == nil || registration.Info == nil {
+		return nil
+	}
+	switch soleProvider(registration) {
+	case "codex":
+		slug := strings.TrimSpace(registration.Info.MetadataModelID)
+		if slug == "" {
+			slug = modelID
+		}
+		return codexClientServiceTiers(slug)
+	case "claude":
+		if _, ok := claudeFastModeModels[modelID]; ok {
+			return []any{serviceTierEntry(servicetier.Fast, "Fast", "")}
+		}
+	}
+	return nil
+}
+
+// soleProvider returns the only provider with active clients for a model, or "".
+func soleProvider(registration *ModelRegistration) string {
+	provider := ""
+	for key, count := range registration.Providers {
+		if count <= 0 {
+			continue
+		}
+		if provider != "" {
+			return ""
+		}
+		provider = key
+	}
+	return provider
+}
+
+// codexClientServiceTiers returns the service tiers the Codex client catalog
+// lists for a slug. The catalog is the upstream's own statement of which
+// tiers (priority, and ultrafast where offered) each model supports.
+func codexClientServiceTiers(slug string) []any {
+	data, revision := GetCodexClientModelsSnapshot()
+	codexServiceTiers.mu.Lock()
+	defer codexServiceTiers.mu.Unlock()
+	if !codexServiceTiers.loaded || codexServiceTiers.revision != revision {
+		codexServiceTiers.bySlug = parseCodexServiceTiers(data)
+		codexServiceTiers.revision = revision
+		codexServiceTiers.loaded = true
+	}
+	tiers := codexServiceTiers.bySlug[slug]
+	if len(tiers) == 0 {
+		return nil
+	}
+	return cloneModelMapValue(tiers).([]any)
+}
+
+func parseCodexServiceTiers(data []byte) map[string][]any {
+	var payload struct {
+		Models []struct {
+			Slug         string `json:"slug"`
+			ServiceTiers []struct {
+				ID          string `json:"id"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
+			} `json:"service_tiers"`
+		} `json:"models"`
+	}
+	if errUnmarshal := json.Unmarshal(data, &payload); errUnmarshal != nil {
+		return nil
+	}
+	bySlug := make(map[string][]any, len(payload.Models))
+	for _, model := range payload.Models {
+		slug := strings.TrimSpace(model.Slug)
+		for _, tier := range model.ServiceTiers {
+			id := strings.TrimSpace(tier.ID)
+			if slug == "" || id == "" {
+				continue
+			}
+			name := strings.TrimSpace(tier.Name)
+			if name == "" {
+				name = id
+			}
+			bySlug[slug] = append(bySlug[slug], serviceTierEntry(id, name, strings.TrimSpace(tier.Description)))
+		}
+	}
+	return bySlug
+}
+
+// speedTierNames are the catalog display names of the canonical tiers.
+var speedTierNames = map[string]string{servicetier.Fast: "Fast", servicetier.Ultrafast: "Ultrafast"}
+
+// routeSpeedTiersLocked pairs "<alias>:<tier>" routes with their "<alias>"
+// route. Paired tier aliases stay routable but are hidden from catalogs; the
+// base alias lists the tier while the tier route has an available target.
+func (r *ModelRegistry) routeSpeedTiersLocked(now time.Time) (map[string][]any, map[string]struct{}) {
+	routes := make(map[string]ModelRoute, len(r.modelRoutes))
+	for _, route := range r.modelRoutes {
+		routes[route.Alias] = route
+	}
+	var tiers map[string][]any
+	var hidden map[string]struct{}
+	for _, route := range r.modelRoutes {
+		for _, tier := range servicetier.Tiers {
+			tierRoute, paired := routes[route.Alias+":"+tier]
+			if !paired {
+				continue
+			}
+			if hidden == nil {
+				hidden = make(map[string]struct{})
+			}
+			hidden[tierRoute.Alias] = struct{}{}
+			if r.routeModelInfoLocked(tierRoute, now) == nil {
+				continue
+			}
+			if tiers == nil {
+				tiers = make(map[string][]any)
+			}
+			tiers[route.Alias] = append(tiers[route.Alias], serviceTierEntry(tier, speedTierNames[tier], ""))
+		}
+	}
+	return tiers, hidden
+}

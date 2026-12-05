@@ -883,7 +883,9 @@ upstream:
 # # openai-compatibility name or a built-in provider key (for example claude or codex);
 # # "model" is a model id that provider serves. "params" sets payload JSON paths for that
 # # target on OpenAI-compatible providers; requests.payload rules still apply afterwards.
-# # A colon is an ordinary alias character: "name:fast" is just another route.
+# # A route "name:fast" (or "name:ultrafast") next to a route "name" is that model's Fast tier:
+# # catalogs list only "name" with service_tiers, and requests reach the tier route through
+# # "model": "name:fast" or a body service_tier of fast/priority (Anthropic speed "fast").
 # model-routes:
 #   - alias: "deepseek-v4.1-flash-1017"
 #     targets:

@@ -20,6 +20,9 @@ type routeCall struct {
 	model          string
 	requestedModel any
 	params         any
+	payload        []byte
+	serviceTier    any
+	speedTier      any
 }
 
 type routeTestExecutor struct {
@@ -40,6 +43,9 @@ func (e *routeTestExecutor) record(req coreexecutor.Request, opts coreexecutor.O
 		model:          req.Model,
 		requestedModel: opts.Metadata[coreexecutor.RequestedModelMetadataKey],
 		params:         opts.Metadata[coreexecutor.ModelRouteParamsMetadataKey],
+		payload:        append([]byte(nil), req.Payload...),
+		serviceTier:    opts.Metadata[coreexecutor.ServiceTierMetadataKey],
+		speedTier:      opts.Metadata[coreexecutor.SpeedTierMetadataKey],
 	})
 }
 
@@ -169,33 +175,137 @@ func TestModelRouteFallsBackAcrossUnrelatedModelsInOrder(t *testing.T) {
 	}
 }
 
-func TestModelRouteColonAliasIsAnOrdinaryIndependentRoute(t *testing.T) {
-	alpha := &routeTestExecutor{execute: okBody}
-	beta := &routeTestExecutor{execute: okBody}
+// Fast reached by slug ("<alias>:fast") or by body (service_tier/speed) lands
+// on the same paired ":fast" route target. The client sees and usage records
+// the base alias plus the tier, and the tier fields never reach the target.
+func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
+	cases := []struct {
+		name  string
+		model string
+		body  string
+	}{
+		{name: "slug", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast"}`},
+		{name: "service_tier fast", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"fast"}`},
+		{name: "service_tier priority", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"priority"}`},
+		{name: "anthropic speed", model: "my-custom-model", body: `{"model":"my-custom-model","speed":"fast"}`},
+		// Both forms present: the slug wins over a disagreeing body tier.
+		{name: "slug wins over body default", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"default"}`},
+		{name: "slug wins over body ultrafast", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"ultrafast"}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alpha := &routeTestExecutor{execute: okBody}
+			beta := &routeTestExecutor{execute: okBody}
+			f := newRouteFixture(t, alpha, beta, testRoutes)
+
+			body, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", tc.model, []byte(tc.body), "")
+			if errMsg != nil {
+				t.Fatalf("unexpected error: %v", errMsg.Error)
+			}
+			if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model" {
+				t.Fatalf("response model = %q, want base alias", got)
+			}
+			calls := f.snapshot()
+			if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
+				t.Fatalf("calls = %+v", calls)
+			}
+			call := calls[0]
+			if call.requestedModel != "my-custom-model" || call.serviceTier != "fast" {
+				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, fast)", call.requestedModel, call.serviceTier)
+			}
+			if call.speedTier != nil {
+				t.Fatalf("tier route target still owes speed tier %v", call.speedTier)
+			}
+			if gjson.GetBytes(call.payload, "service_tier").Exists() || gjson.GetBytes(call.payload, "speed").Exists() {
+				t.Fatalf("tier fields reached the route target: %s", call.payload)
+			}
+		})
+	}
+}
+
+func TestModelRouteFastStreamReachesTierTarget(t *testing.T) {
+	alpha := &routeTestExecutor{stream: func(req coreexecutor.Request) []coreexecutor.StreamChunk { return nil }}
+	beta := &routeTestExecutor{stream: func(req coreexecutor.Request) []coreexecutor.StreamChunk {
+		return []coreexecutor.StreamChunk{{Payload: []byte(`data: {"model":"` + req.Model + `"}`)}}
+	}}
 	f := newRouteFixture(t, alpha, beta, testRoutes)
 
-	body, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:fast", []byte(`{"model":"my-custom-model:fast"}`), "")
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
+	dataChan, _, errChan := f.handler.ExecuteStreamWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast","stream":true}`), "")
+	var chunks []string
+	for chunk := range dataChan {
+		chunks = append(chunks, string(chunk))
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model:fast" {
-		t.Fatalf("response model = %q", got)
+	for errMsg := range errChan {
+		if errMsg != nil {
+			t.Fatalf("stream error: %v", errMsg.Error)
+		}
 	}
 	calls := f.snapshot()
 	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
 		t.Fatalf("calls = %+v", calls)
 	}
-
-	body, _, errMsg = f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model"}`), "")
-	if errMsg != nil {
-		t.Fatalf("unexpected base error: %v", errMsg.Error)
+	if len(chunks) != 1 || !strings.Contains(chunks[0], `"model":"my-custom-model"`) {
+		t.Fatalf("chunks = %q, want base alias", chunks)
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model" {
-		t.Fatalf("base response model = %q", got)
+}
+
+// A tier without its own route uses the base route. Route targets still lose
+// the client tier fields, and the tier stays owed so a native target can apply it.
+func TestModelRouteTierWithoutRouteFallsBackToBaseRoute(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: okBody}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:ultrafast", []byte(`{"model":"my-custom-model:ultrafast","speed":"fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	if len(calls) != 1 || calls[0].provider != "openai-compatible-alpha" || calls[0].model != "mimo-v2.6-pro" {
+		t.Fatalf("calls = %+v, want base route first target", calls)
+	}
+	if calls[0].speedTier != "ultrafast" || calls[0].requestedModel != "my-custom-model" {
+		t.Fatalf("call = %+v, want owed ultrafast on base alias", calls[0])
+	}
+	if gjson.GetBytes(calls[0].payload, "speed").Exists() {
+		t.Fatalf("tier fields reached the route target: %s", calls[0].payload)
+	}
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"flex"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	calls = f.snapshot()
-	if calls[len(calls)-1].provider != "openai-compatible-alpha" || calls[len(calls)-1].model != "mimo-v2.6-pro" {
-		t.Fatalf("base route did not use its own first target: %+v", calls)
+	last := calls[len(calls)-1]
+	if last.provider != "openai-compatible-alpha" || last.speedTier != nil || last.serviceTier != "flex" {
+		t.Fatalf("plain call = %+v, want base route, no tier, usage flex", last)
+	}
+	if gjson.GetBytes(last.payload, "service_tier").Exists() {
+		t.Fatalf("service_tier reached the route target: %s", last.payload)
+	}
+}
+
+// Outside model routes, a ":fast" slug on a native model becomes the base
+// model plus an owed tier, while a provider's own ":fast" model id (Inco's
+// endpoints) is an ordinary model.
+func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: okBody}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	if len(calls) != 1 || calls[0].model != "glm-5.3-flash" || calls[0].speedTier != "fast" || calls[0].requestedModel != "glm-5.3-flash" {
+		t.Fatalf("native slug call = %+v", calls)
+	}
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "deepseek-v4.1-flash:fast", []byte(`{"model":"deepseek-v4.1-flash:fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls = f.snapshot()
+	last := calls[len(calls)-1]
+	if last.model != "deepseek-v4.1-flash:fast" || last.speedTier != nil || last.serviceTier != "auto" {
+		t.Fatalf("provider :fast id call = %+v", last)
 	}
 }
 

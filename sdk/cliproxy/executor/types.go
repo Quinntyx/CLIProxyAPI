@@ -32,6 +32,12 @@ const ReasoningEffortMetadataKey = "reasoning_effort"
 // ServiceTierMetadataKey stores the client-requested service tier for usage logs.
 const ServiceTierMetadataKey = "service_tier"
 
+// SpeedTierMetadataKey stores the canonical speed tier ("fast" or "ultrafast")
+// the executor must still express in its upstream's own request form. It is
+// absent when no tier was requested or a model route already dispatched to the
+// tier's own target.
+const SpeedTierMetadataKey = "speed_tier"
+
 // GenerateMetadataKey stores whether the client requested actual generation for usage logs.
 // Missing or true means generation is enabled; only an explicit false disables generation.
 const GenerateMetadataKey = "generate"

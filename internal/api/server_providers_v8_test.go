@@ -533,15 +533,30 @@ func TestManagementV8ModelsListsRouteAliases(t *testing.T) {
 	if err := json.Unmarshal(body, &resp); err != nil {
 		t.Fatal(err)
 	}
-	ids := map[string]bool{}
+	models := map[string]map[string]any{}
 	for _, model := range resp.Data {
 		id, _ := model["id"].(string)
-		ids[id] = true
+		models[id] = model
 		if model["object"] != "model" {
 			t.Fatalf("model entry = %v", model)
 		}
 	}
-	if resp.Object != "list" || !ids["my-custom-model"] || !ids["my-custom-model:fast"] || !ids["mimo-v2.6-pro"] {
+	if resp.Object != "list" || models["my-custom-model"] == nil || models["mimo-v2.6-pro"] == nil {
 		t.Fatalf("models = %s", body)
+	}
+	// The paired ":fast" route is a tier of its base alias, not a model of its own.
+	if models["my-custom-model:fast"] != nil {
+		t.Fatalf("paired :fast alias listed: %s", body)
+	}
+	tiers, _ := json.Marshal(models["my-custom-model"]["service_tiers"])
+	if string(tiers) != `[{"id":"fast","name":"Fast"}]` {
+		t.Fatalf("my-custom-model service_tiers = %s", tiers)
+	}
+	if _, ok := models["mimo-v2.6-pro"]["service_tiers"]; ok {
+		t.Fatalf("model without tiers carries service_tiers: %v", models["mimo-v2.6-pro"])
+	}
+	// Inco's own ":fast" model id is an ordinary provider model.
+	if models["deepseek-v4.1-flash:fast"] == nil {
+		t.Fatalf("provider model with a :fast id hidden: %s", body)
 	}
 }

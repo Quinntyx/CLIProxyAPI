@@ -10,6 +10,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/tidwall/gjson"
@@ -19,17 +20,22 @@ import (
 
 // modelRouteTarget is one resolved step of a configured model route.
 type modelRouteTarget struct {
-	// Alias is the client-visible model id; responses and usage keep it.
+	// Alias is the client-visible base model id; responses and usage keep it.
 	Alias string
 	// Provider is the resolved execution provider key.
 	Provider string
 	// Model is the provider model id, carrying any requested thinking suffix.
 	Model  string
 	Params map[string]any
+	// SpeedTier is the tier this target still has to express upstream; it is
+	// empty when the target belongs to the tier's own "<alias>:<tier>" route.
+	SpeedTier string
 }
 
-// resolveModelRoute returns the ordered targets for a configured alias. Nested
-// target executions, forced-provider executions and Home mode never re-route.
+// resolveModelRoute returns the ordered targets for a configured alias. A
+// requested speed tier selects the paired "<alias>:<tier>" route when one is
+// configured and otherwise falls back to the base route. Nested target
+// executions, forced-provider executions and Home mode never re-route.
 func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelExecutionOptions) ([]modelRouteTarget, bool) {
 	if h == nil || h.Cfg == nil || len(h.Cfg.ModelRoutes) == 0 || execOptions.modelRoute != nil {
 		return nil, false
@@ -55,6 +61,12 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 		alias = strings.TrimSpace(parsed.ModelName)
 		suffix = parsed.RawSuffix
 	}
+	speedTier := execOptions.speedTier.apply
+	if speedTier != "" {
+		if tierRoute, okTier := h.Cfg.LookupModelRoute(alias + ":" + speedTier); okTier {
+			route, speedTier = tierRoute, ""
+		}
+	}
 	targets := make([]modelRouteTarget, 0, len(route.Targets))
 	for _, target := range route.Targets {
 		model := target.Model
@@ -62,10 +74,11 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 			model = fmt.Sprintf("%s(%s)", model, suffix)
 		}
 		targets = append(targets, modelRouteTarget{
-			Alias:    alias,
-			Provider: h.modelRouteProviderKey(target.Provider),
-			Model:    model,
-			Params:   target.Params,
+			Alias:     alias,
+			Provider:  h.modelRouteProviderKey(target.Provider),
+			Model:     model,
+			Params:    target.Params,
+			SpeedTier: speedTier,
 		})
 	}
 	return targets, len(targets) > 0
@@ -91,7 +104,15 @@ func (h *BaseAPIHandler) modelRouteProviderKey(provider string) string {
 func (t *modelRouteTarget) options(execOptions modelExecutionOptions) modelExecutionOptions {
 	execOptions.ForcedProvider = t.Provider
 	execOptions.modelRoute = t
+	execOptions.speedTier.apply = t.SpeedTier
 	return execOptions
+}
+
+// modelRouteBody removes client tier fields before a routed execution: route
+// targets such as Inco or OpenRouter reject unknown service_tier/speed values,
+// and a tier still owed upstream travels in execution metadata instead.
+func modelRouteBody(rawJSON []byte) []byte {
+	return servicetier.StripBody(rawJSON)
 }
 
 // applyModelRouteMetadata keeps the alias as the requested model and hands the

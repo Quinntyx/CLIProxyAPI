@@ -133,6 +133,12 @@ func (m *ModelInfo) UnmarshalJSON(data []byte) error {
 type availableModelsCacheEntry struct {
 	models    []map[string]any
 	expiresAt time.Time
+	// codexRevision is the Codex client catalog revision the service tiers came from.
+	codexRevision uint64
+}
+
+func (e availableModelsCacheEntry) fresh(now time.Time, codexRevision uint64) bool {
+	return (e.expiresAt.IsZero() || now.Before(e.expiresAt)) && e.codexRevision == codexRevision
 }
 
 // ThinkingSupport describes a model family's supported internal reasoning budget range.
@@ -1277,9 +1283,10 @@ func (r *ModelRegistry) IsModelQuotaExceededForClient(clientID, modelID string) 
 //   - []map[string]any: List of available models in the requested format
 func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any {
 	now := time.Now()
+	codexRevision := GetCodexClientModelsRevision()
 
 	r.mutex.RLock()
-	if cache, ok := r.availableModelsCache[handlerType]; ok && (cache.expiresAt.IsZero() || now.Before(cache.expiresAt)) {
+	if cache, ok := r.availableModelsCache[handlerType]; ok && cache.fresh(now, codexRevision) {
 		models := cloneModelMaps(cache.models)
 		r.mutex.RUnlock()
 		return models
@@ -1290,14 +1297,15 @@ func (r *ModelRegistry) GetAvailableModels(handlerType string) []map[string]any 
 	defer r.mutex.Unlock()
 	r.ensureAvailableModelsCacheLocked()
 
-	if cache, ok := r.availableModelsCache[handlerType]; ok && (cache.expiresAt.IsZero() || now.Before(cache.expiresAt)) {
+	if cache, ok := r.availableModelsCache[handlerType]; ok && cache.fresh(now, codexRevision) {
 		return cloneModelMaps(cache.models)
 	}
 
 	models, expiresAt := r.buildAvailableModelsLocked(handlerType, now)
 	r.availableModelsCache[handlerType] = availableModelsCacheEntry{
-		models:    cloneModelMaps(models),
-		expiresAt: expiresAt,
+		models:        cloneModelMaps(models),
+		expiresAt:     expiresAt,
+		codexRevision: codexRevision,
 	}
 
 	return models
@@ -1392,11 +1400,23 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 
 		model := r.convertModelToMap(registration.Info, handlerType)
 		if model != nil {
+			if handlerType == "openai" {
+				if tiers := modelServiceTiers(modelID, registration); len(tiers) > 0 {
+					model["service_tiers"] = tiers
+				}
+			}
 			models = append(models, model)
 		}
 	}
+	routeTiers, hiddenTierAliases := r.routeSpeedTiersLocked(now)
 	for _, route := range r.modelRoutes {
+		if _, hidden := hiddenTierAliases[route.Alias]; hidden {
+			continue
+		}
 		if model := r.convertModelToMap(r.routeModelInfoLocked(route, now), handlerType); model != nil {
+			if handlerType == "openai" && len(routeTiers[route.Alias]) > 0 {
+				model["service_tiers"] = routeTiers[route.Alias]
+			}
 			models = append(models, model)
 		}
 	}
