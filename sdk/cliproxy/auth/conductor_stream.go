@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -123,8 +124,11 @@ func readStreamBootstrap(ctx context.Context, ch <-chan cliproxyexecutor.StreamC
 func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options) *cliproxyexecutor.StreamResult {
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
+	responseFormat := string(cliproxyexecutor.ResponseFormatOrSource(opts))
 	go func() {
 		defer close(out)
+		// The attempt ends with this stream; its usage records take the delivered id.
+		defer responseid.Finish(ctx)
 		var failed bool
 		forward := true
 		var rewriter *StreamRewriter
@@ -171,6 +175,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			chunk.Payload = payload
 			if ctx == nil {
 				out <- chunk
+				responseid.Deliver(ctx, responseFormat, payload)
 				return true
 			}
 			select {
@@ -178,6 +183,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				forward = false
 				return false
 			case out <- chunk:
+				responseid.Deliver(ctx, responseFormat, payload)
 				return true
 			}
 		}

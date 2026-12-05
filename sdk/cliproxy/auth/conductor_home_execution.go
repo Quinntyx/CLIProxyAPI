@@ -261,6 +261,9 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				releaseAttempt()
 				attemptAliasResult := resolveAttemptAliasResult(routing, preparedAuth, routeModel, upstreamModel, aliasResult)
 				rewriteForceMappedResponse(&response, attemptAliasResult)
+				if !countTokens {
+					deliverResponse(execCtx, execOpts, response)
+				}
 				if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
 					selection.End("completed")
 				}

@@ -55,8 +55,9 @@ type Record struct {
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
 	// ResponseID is the response id as delivered to the client, empty when it
-	// could not be observed reliably on the serving path. Publish fills it from
-	// the attempt's responseid capture when unset.
+	// could not be observed reliably on the serving path. Publish fills it with the
+	// id delivered so far when unset; a record published before its attempt's id was
+	// delivered gets the final id through responseid.AfterFinal.
 	ResponseID string
 	// UsageTag is the validated X-Usage-Tag of the inbound request.
 	UsageTag string
@@ -416,7 +417,7 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		}
 	}
 	if record.ResponseID == "" {
-		record.ResponseID = responseid.FromContext(ctx)
+		record.ResponseID = responseid.Current(ctx)
 	}
 	if record.UsageTag == "" && record.AgentID == "" && record.ParentAgentID == "" {
 		attribution := AttributionFromContext(ctx)

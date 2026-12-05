@@ -10,7 +10,6 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -299,7 +298,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 					_ = closer.Close()
 				}
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "read", mappedErr)
-				responseid.Discard(ctx)
 				reporter.PublishFailure(ctx, mappedErr)
 				return nil, mappedErr
 			}
@@ -337,7 +335,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 						_ = closer.Close()
 					}
 					helps.RecordAPIWebsocketError(ctx, e.cfg, "unexpected_binary", errBinary)
-					responseid.Discard(ctx)
 					reporter.PublishFailure(ctx, errBinary)
 					return nil, errBinary
 				}
@@ -370,14 +367,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if errClearReplay := clearCodexReasoningReplayOnWebsocketError(ctx, replayScope, payload); errClearReplay != nil {
 					helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", errClearReplay)
-					responseid.Discard(ctx)
 					reporter.PublishFailure(ctx, errClearReplay)
 					return nil, errClearReplay
 				}
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", wsErr)
-				if !timeoutReached {
-					responseid.Discard(ctx)
-				}
 				reporter.PublishFailure(ctx, wsErr)
 				if timeoutReached {
 					helps.LogWithRequestID(ctx).Debugf("codex websockets executor: bootstrap error after %d messages read / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
@@ -411,15 +404,10 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
 					helps.RecordAPIWebsocketError(ctx, e.cfg, "replay_clear_error", errClearReplay)
-					responseid.Discard(ctx)
 					reporter.PublishFailure(ctx, errClearReplay)
 					return nil, errClearReplay
 				}
 				helps.RecordAPIWebsocketError(ctx, e.cfg, "upstream_error", streamErr)
-				if failoverPending {
-					// The held frames never reach the client.
-					responseid.Discard(ctx)
-				}
 				reporter.PublishFailure(ctx, streamErr)
 				if failoverPending {
 					if isEphemeralSession {
@@ -466,6 +454,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				if eventType != "response.incomplete" {
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
 				}
+				if detail, ok := helps.ParseCodexUsage(completedPayload); ok {
+					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
+				}
 			}
 
 			var currentChunks [][]byte
@@ -475,8 +468,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				downstreamPayload := helps.EnsureResponsesUsageDetails(payload)
 				currentChunks = [][]byte{downstreamPayload}
-				// Downstream websocket frames skip the translator, which otherwise captures the id.
-				responseid.Observe(ctx, string(responseFormat), downstreamPayload)
 			} else {
 				payload = normalizeCodexWebsocketCompletion(payload)
 				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
@@ -484,11 +475,6 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				}
 				line := encodeCodexWebsocketAsSSE(payload)
 				currentChunks = helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
-			}
-			// Usage is published after the client output is built, so a response id that
-			// first appears in the terminal frame is already captured.
-			if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
-				publishCodexWebsocketUsage(ctx, reporter, completedPayload)
 			}
 
 			// !isTerminalEvent is redundant against the closed allow-list, which admits no terminal
@@ -702,19 +688,18 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 				if eventType != "response.incomplete" {
 					cacheCodexReasoningReplayFromCompleted(replayScope, completedPayload)
 				}
+				if detail, ok := helps.ParseCodexUsage(completedPayload); ok {
+					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
+				}
 			}
 
-			terminalUsage := eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete"
 			if cliproxyexecutor.DownstreamWebsocket(ctx) {
-				if terminalUsage {
+				if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 					payload = completedPayload
 				}
 				downstreamPayload := helps.EnsureResponsesUsageDetails(payload)
-				// Downstream websocket frames skip the translator, which otherwise captures the id.
-				responseid.Observe(ctx, string(responseFormat), downstreamPayload)
-				if terminalUsage {
-					publishCodexWebsocketUsage(ctx, reporter, completedPayload)
-				}
 				if !send(cliproxyexecutor.StreamChunk{Payload: downstreamPayload}) {
 					terminateReason = "context_done"
 					terminateErr = ctx.Err()
@@ -727,17 +712,12 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 			}
 
 			payload = normalizeCodexWebsocketCompletion(payload)
-			if terminalUsage {
+			if eventType == "response.completed" || eventType == "response.done" || eventType == "response.incomplete" {
 				payload = completedPayload
 			}
 			eventType = gjson.GetBytes(payload, "type").String()
 			line := encodeCodexWebsocketAsSSE(payload)
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, clientBody, line, &param, claudeInputTokens)
-			// Usage is published after the client output is built, so a response id that
-			// first appears in the terminal frame is already captured.
-			if terminalUsage {
-				publishCodexWebsocketUsage(ctx, reporter, completedPayload)
-			}
 			for i := range chunks {
 				if !send(cliproxyexecutor.StreamChunk{Payload: chunks[i]}) {
 					terminateReason = "context_done"
@@ -838,13 +818,4 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		optimizeMultiAgentV2: optimizeMultiAgentV2,
 		multiAgentV2Conflict: multiAgentV2Conflict,
 	}, nil
-}
-
-// publishCodexWebsocketUsage records the usage of a completed websocket response.
-func publishCodexWebsocketUsage(ctx context.Context, reporter *helps.UsageReporter, completedPayload []byte) {
-	if detail, ok := helps.ParseCodexUsage(completedPayload); ok {
-		reporter.Publish(ctx, detail)
-	} else {
-		reporter.EnsurePublished(ctx)
-	}
 }

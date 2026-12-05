@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
@@ -138,12 +139,8 @@ type ledgerPlugin struct{}
 
 // HandleUsage appends records of tagged requests. Failures are logged and never
 // reach the request that produced the record.
-func (ledgerPlugin) HandleUsage(_ context.Context, record coreusage.Record) {
-	if !coreusage.ValidAttributionValue(record.UsageTag) {
-		return
-	}
-	current, _ := Current()
-	if current == nil {
+func (ledgerPlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
+	if !coreusage.ValidAttributionValue(record.UsageTag) || !Enabled() {
 		return
 	}
 	if !coreusage.ValidAttributionValue(record.AgentID) {
@@ -151,6 +148,23 @@ func (ledgerPlugin) HandleUsage(_ context.Context, record coreusage.Record) {
 	}
 	if !coreusage.ValidAttributionValue(record.ParentAgentID) {
 		record.ParentAgentID = ""
+	}
+	if record.ResponseID != "" {
+		appendRecord(record)
+		return
+	}
+	// The record was published before its attempt delivered an id, so it is
+	// appended when the attempt ends, with the id the client received or none.
+	responseid.AfterFinal(ctx, func(id string) {
+		record.ResponseID = id
+		appendRecord(record)
+	})
+}
+
+func appendRecord(record coreusage.Record) {
+	current, _ := Current()
+	if current == nil {
+		return
 	}
 	if _, errAppend := current.AppendRecord(record); errAppend != nil {
 		logDroppedRecord(errAppend)

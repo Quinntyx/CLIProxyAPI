@@ -4,7 +4,6 @@ import (
 	"context"
 	"sync"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
@@ -285,7 +284,6 @@ func (r *Registry) TranslateStream(ctx context.Context, from, to Format, model s
 			outputs[i] = hooks.NormalizeResponseAfter(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, output, true)
 		}
 	}
-	responseid.Observe(ctx, string(to), outputs...)
 	return outputs
 }
 
@@ -316,7 +314,6 @@ func (r *Registry) TranslateNonStream(ctx context.Context, from, to Format, mode
 	if hooks != nil {
 		body = hooks.NormalizeResponseAfter(ctx, from, to, model, originalRequestRawJSON, requestRawJSON, body, false)
 	}
-	responseid.Observe(ctx, string(to), body)
 	return body
 }
 

@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -253,28 +254,14 @@ func (s *Store) reserveSeq() error {
 
 // Query returns rows with seq > after in ascending order, scanning at most limit
 // retained rows and keeping those whose tag starts with tagPrefix. Reading never
-// removes rows, and only rows already synced to disk are returned.
+// removes rows, and only rows already synced to disk are returned. Files are read
+// from a snapshot taken under the lock, so appends are not held up by the scan.
 func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return Page{}, errClosed
+	files, cutoff, page, errSnapshot := s.snapshot(after)
+	if errSnapshot != nil {
+		return Page{}, errSnapshot
 	}
-	if s.unsynced && s.active != nil {
-		if errSync := s.active.Sync(); errSync != nil {
-			return Page{}, fmt.Errorf("usage ledger: sync before read: %w", errSync)
-		}
-		s.unsynced = false
-	}
-	now := s.now()
-	s.prune(now)
-	page := Page{
-		LedgerID:   s.meta.LedgerID,
-		ServerTime: formatTime(now),
-		NextCursor: after,
-		Requests:   []Row{},
-	}
-	oldest, errOldest := s.oldestRetained(s.cutoff(now))
+	oldest, errOldest := oldestRetained(files, cutoff)
 	if errOldest != nil {
 		return Page{}, errOldest
 	}
@@ -287,11 +274,11 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	}
 	start := max(after+1, oldest)
 	var newest uint64
-	for _, file := range s.files {
+	for _, file := range files {
 		newest = max(newest, file.lastSeq)
 	}
 	scanned := 0
-	for _, file := range s.files {
+	for _, file := range files {
 		if file.rows == 0 || file.lastSeq < start {
 			continue
 		}
@@ -320,10 +307,40 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	return page, nil
 }
 
+// snapshot syncs pending appends, prunes, and copies the file index. Copies stay
+// valid without the lock: files only grow past the copied sizes, and a file pruned
+// meanwhile reads as empty.
+func (s *Store) snapshot(after uint64) ([]dayFile, int64, Page, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, 0, Page{}, errClosed
+	}
+	if s.unsynced && s.active != nil {
+		if errSync := s.active.Sync(); errSync != nil {
+			return nil, 0, Page{}, fmt.Errorf("usage ledger: sync before read: %w", errSync)
+		}
+		s.unsynced = false
+	}
+	now := s.now()
+	s.prune(now)
+	files := make([]dayFile, len(s.files))
+	for i, file := range s.files {
+		files[i] = *file
+	}
+	page := Page{
+		LedgerID:   s.meta.LedgerID,
+		ServerTime: formatTime(now),
+		NextCursor: after,
+		Requests:   []Row{},
+	}
+	return files, s.cutoff(now), page, nil
+}
+
 // oldestRetained returns the seq of the first row committed at or after cutoff,
 // or 0 when no row is retained. It does not rely on prune having succeeded.
-func (s *Store) oldestRetained(cutoff int64) (uint64, error) {
-	for _, file := range s.files {
+func oldestRetained(files []dayFile, cutoff int64) (uint64, error) {
+	for _, file := range files {
 		if file.rows == 0 || file.lastCommit < cutoff {
 			continue
 		}
@@ -402,9 +419,17 @@ func (s *Store) activeFile(now time.Time) (*dayFile, error) {
 		last = &dayFile{day: day, path: filepath.Join(s.dir, filePrefix+day+fileSuffix)}
 		s.files = append(s.files, last)
 	}
+	_, errStat := os.Stat(last.path)
 	handle, errOpen := os.OpenFile(last.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if errOpen != nil {
 		return nil, fmt.Errorf("usage ledger: open %s: %w", last.path, errOpen)
+	}
+	if errors.Is(errStat, os.ErrNotExist) {
+		// The new file's directory entry must be durable before reads serve its rows.
+		if errSync := syncDir(s.dir); errSync != nil {
+			_ = handle.Close()
+			return nil, errSync
+		}
 	}
 	s.active = handle
 	return last, nil
@@ -417,16 +442,17 @@ func (s *Store) lastFile() *dayFile {
 	return s.files[len(s.files)-1]
 }
 
-// prune deletes day files whose every row is past retention, and empty files
-// other than the one open for append. A file that cannot be deleted stays
-// indexed; reads skip it by its commit times.
+// prune deletes day files whose every row is past retention, and zero-length
+// files other than the one open for append. A file with content but no readable
+// row is kept for inspection. A file that cannot be deleted stays indexed; reads
+// skip it by its commit times.
 func (s *Store) prune(now time.Time) {
 	cutoff := s.cutoff(now)
 	kept := s.files[:0]
 	for i, file := range s.files {
 		last := i == len(s.files)-1
 		expired := file.rows > 0 && file.lastCommit < cutoff
-		emptyIdle := file.rows == 0 && !(last && s.active != nil)
+		emptyIdle := file.rows == 0 && file.size == 0 && !(last && s.active != nil)
 		if !expired && !emptyIdle {
 			kept = append(kept, file)
 			continue
@@ -489,18 +515,27 @@ func (s *Store) writeMeta(meta ledgerMeta) error {
 		}
 		return fmt.Errorf("usage ledger: write metadata: %w", errWrite)
 	}
-	syncDir(s.dir)
-	return nil
+	return syncDir(s.dir)
 }
 
-// syncDir makes a rename durable where the platform supports syncing directories.
-func syncDir(dir string) {
+// syncDir makes a new or renamed entry in dir durable. Windows cannot sync a
+// directory handle and makes entries durable with the file data.
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
 	handle, errOpen := os.Open(dir)
 	if errOpen != nil {
-		return
+		return fmt.Errorf("usage ledger: sync %s: %w", dir, errOpen)
 	}
-	_ = handle.Sync()
-	_ = handle.Close()
+	errSync := handle.Sync()
+	if errClose := handle.Close(); errSync == nil {
+		errSync = errClose
+	}
+	if errSync != nil {
+		return fmt.Errorf("usage ledger: sync %s: %w", dir, errSync)
+	}
+	return nil
 }
 
 func dayFromFileName(name string) (string, bool) {
@@ -589,6 +624,9 @@ func (f *dayFile) markOffset(i int) int64 {
 // or the indexed end of the file is reached.
 func (f *dayFile) scan(offset int64, visit func(storedRow) bool) (done bool, err error) {
 	handle, errOpen := os.Open(f.path)
+	if errors.Is(errOpen, os.ErrNotExist) {
+		return false, nil
+	}
 	if errOpen != nil {
 		return false, fmt.Errorf("usage ledger: open %s: %w", f.path, errOpen)
 	}

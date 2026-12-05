@@ -31,6 +31,13 @@ func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 }
 
+// deliverResponse records the non-stream body returned to the client as the
+// attempt's delivered output and ends the attempt.
+func deliverResponse(ctx context.Context, opts cliproxyexecutor.Options, resp cliproxyexecutor.Response) {
+	responseid.Deliver(ctx, string(cliproxyexecutor.ResponseFormatOrSource(opts)), resp.Payload)
+	responseid.Finish(ctx)
+}
+
 func claudeOAuthRequestCancellation(ctx context.Context, auth *Auth, err error) error {
 	if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "claude") || !strings.EqualFold(strings.TrimSpace(auth.Attributes["auth_kind"]), "oauth") {
 		return nil
@@ -670,6 +677,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			m.MarkResult(execCtx, result)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
+			deliverResponse(execCtx, execOpts, resp)
 			return resp, nil
 		}
 		if authErr != nil {

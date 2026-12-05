@@ -448,3 +448,35 @@ func TestQueryAfterMaxCursorReturnsNothing(t *testing.T) {
 		t.Fatalf("page = %+v", page)
 	}
 }
+
+// Reads scan a snapshot outside the lock while appends continue.
+func TestConcurrentAppendsAndReads(t *testing.T) {
+	store := openTestStore(t, t.TempDir(), 30, newTestClock())
+	const total = markInterval * 2
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < total; i++ {
+			if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err != nil {
+				t.Errorf("AppendRecord: %v", err)
+				return
+			}
+		}
+	}()
+	var cursor uint64
+	seen := 0
+	for seen < total {
+		page, err := store.Query(cursor, 50, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, row := range page.Requests {
+			if row.Seq != cursor+1 {
+				t.Fatalf("seq %d after cursor %d", row.Seq, cursor)
+			}
+			cursor = row.Seq
+			seen++
+		}
+	}
+	<-done
+}

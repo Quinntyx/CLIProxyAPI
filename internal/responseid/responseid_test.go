@@ -5,7 +5,7 @@ import (
 	"testing"
 )
 
-func TestExtract(t *testing.T) {
+func TestDeliveredFormats(t *testing.T) {
 	cases := []struct {
 		name    string
 		format  string
@@ -40,32 +40,112 @@ func TestExtract(t *testing.T) {
 			`{"id":42,"type":"message"}`, ""},
 		{"id with whitespace", "claude",
 			`{"id":"msg 01","type":"message"}`, ""},
+		{"sse event split over data lines", "claude",
+			"event: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_split\"}}\n\n", "msg_split"},
+		{"crlf sse", "openai",
+			"data: {\"id\":\"chatcmpl-crlf\",\"object\":\"chat.completion.chunk\"}\r\n\r\n", "chatcmpl-crlf"},
+		{"sse event without trailing blank line", "claude",
+			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tail\"}}", "msg_tail"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := extract(tc.format, []byte(tc.payload)); got != tc.want {
-				t.Fatalf("extract = %q, want %q", got, tc.want)
+			ctx := WithCapture(context.Background())
+			Deliver(ctx, tc.format, []byte(tc.payload))
+			Finish(ctx)
+			if got := Current(ctx); got != tc.want {
+				t.Fatalf("delivered id = %q, want %q", got, tc.want)
 			}
 		})
 	}
 }
 
-func TestCaptureIsPerAttemptAndFirstIDWins(t *testing.T) {
-	Observe(context.Background(), "claude", []byte(`{"id":"msg_none","type":"message"}`))
-	if got := FromContext(context.Background()); got != "" {
-		t.Fatalf("id without capture = %q", got)
+func TestEventSplitAcrossChunks(t *testing.T) {
+	event := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_chunks\"}}\n\n"
+	ctx := WithCapture(context.Background())
+	for i := 0; i < len(event); i += 7 {
+		Deliver(ctx, "claude", []byte(event[i:min(i+7, len(event))]))
+	}
+	if got := Current(ctx); got != "msg_chunks" {
+		t.Fatalf("delivered id = %q", got)
+	}
+}
+
+func TestUnterminatedEventPerChunk(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "openai-response", []byte("event: response.created"))
+	Deliver(ctx, "openai-response", []byte("data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_line\",\"object\":\"response\"}}"))
+	if got := Current(ctx); got != "resp_line" {
+		t.Fatalf("delivered id = %q", got)
+	}
+}
+
+func TestFirstDeliveredIDWins(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "claude", []byte("data: {\"type\":\"ping\"}\n\n"))
+	Deliver(ctx, "claude", []byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_first\"}}\n\n"))
+	Deliver(ctx, "claude", []byte("data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_second\"}}\n\n"))
+	if got := Current(ctx); got != "msg_first" {
+		t.Fatalf("delivered id = %q", got)
+	}
+}
+
+func TestAfterFinalWaitsForTheAttemptToEnd(t *testing.T) {
+	got := make(chan string, 1)
+	AfterFinal(context.Background(), func(id string) { got <- id })
+	if id := <-got; id != "" {
+		t.Fatalf("without capture: %q", id)
 	}
 
-	attempt := WithCapture(context.Background())
-	Observe(attempt, "claude", []byte(`data: {"type":"ping"}`))
-	Observe(attempt, "claude", []byte("event: x\n"), []byte(`data: {"type":"message_start","message":{"id":"msg_first"}}`))
-	Observe(attempt, "claude", []byte(`data: {"type":"message_start","message":{"id":"msg_second"}}`))
-	if got := FromContext(attempt); got != "msg_first" {
-		t.Fatalf("captured id = %q, want msg_first", got)
+	ctx := WithCapture(context.Background())
+	AfterFinal(ctx, func(id string) { got <- id })
+	Deliver(ctx, "openai-response", []byte(`{"type":"response.created","response":{"id":"resp_1","object":"response"}}`))
+	select {
+	case id := <-got:
+		t.Fatalf("waiter ran before the attempt ended: %q", id)
+	default:
 	}
+	Finish(ctx)
+	if id := <-got; id != "resp_1" {
+		t.Fatalf("waiter id = %q", id)
+	}
+	// After the end, waiters run at once and later output is ignored.
+	Deliver(ctx, "openai-response", []byte(`{"id":"resp_late","object":"response"}`))
+	AfterFinal(ctx, func(id string) { got <- id })
+	if id := <-got; id != "resp_1" {
+		t.Fatalf("late waiter id = %q", id)
+	}
+}
 
-	retry := WithCapture(attempt)
-	if got := FromContext(retry); got != "" {
-		t.Fatalf("retry inherited id %q", got)
+func TestNextAttemptEndsThePreviousOne(t *testing.T) {
+	first := WithCapture(context.Background())
+	got := make(chan string, 1)
+	AfterFinal(first, func(id string) { got <- id })
+	second := WithCapture(first)
+	if id := <-got; id != "" {
+		t.Fatalf("abandoned attempt id = %q, want none", id)
+	}
+	if Current(second) != "" {
+		t.Fatal("next attempt inherited an id")
+	}
+}
+
+func TestCancelledContextEndsTheAttempt(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	ctx := WithCapture(parent)
+	got := make(chan string, 1)
+	AfterFinal(ctx, func(id string) { got <- id })
+	cancel()
+	if id := <-got; id != "" {
+		t.Fatalf("id = %q", id)
+	}
+}
+
+func TestIgnoredCaptureDeliversNothing(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	Ignore(ctx)
+	Deliver(ctx, "openai-response", []byte(`{"id":"resp_x","object":"response"}`))
+	Finish(ctx)
+	if got := Current(ctx); got != "" {
+		t.Fatalf("ignored capture id = %q", got)
 	}
 }

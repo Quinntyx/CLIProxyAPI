@@ -31,6 +31,8 @@ const (
 	ledgerTestCodexModel  = "gpt-ledger-e2e"
 	ledgerTestTag         = "t3:1:env-uuid:claudeAgent:claudeAgent:thread%3Aid"
 	ledgerTestKey         = "ledger-management-key"
+	// ledgerOverloadedCodexKey selects an upstream that rejects every stream at bootstrap.
+	ledgerOverloadedCodexKey = "overloaded-codex-key"
 )
 
 // ledgerUpstream is a fake Anthropic and Codex upstream that remembers every
@@ -47,6 +49,11 @@ func (u *ledgerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	stream := strings.Contains(string(body), `"stream":true`)
 	switch {
+	case strings.HasSuffix(r.URL.Path, "/messages") && stream && strings.Contains(string(body), "split-data"):
+		// SSE allows one event's data over several lines; the client joins them.
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_e2e_split\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""+ledgerTestClaudeModel+"\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")
+		_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	case strings.HasSuffix(r.URL.Path, "/messages") && stream:
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range []string{
@@ -63,6 +70,11 @@ func (u *ledgerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasSuffix(r.URL.Path, "/messages"):
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"id":"msg_e2e_json","type":"message","role":"assistant","model":"` + ledgerTestClaudeModel + `","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":2}}`))
+	case strings.HasSuffix(r.URL.Path, "/responses") && r.Header.Get("Authorization") == "Bearer "+ledgerOverloadedCodexKey:
+		// A capacity rejection inside an HTTP 200 stream, after a response.created the client never sees.
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_discarded\",\"object\":\"response\"}}\n\n")
+		_, _ = fmt.Fprint(w, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"service_unavailable_error\",\"code\":\"server_is_overloaded\",\"message\":\"Our servers are currently overloaded.\"},\"sequence_number\":2}\n\n")
 	case strings.HasSuffix(r.URL.Path, "/responses"):
 		w.Header().Set("Content-Type", "text/event-stream")
 		created := `{"type":"response.created","response":{"id":"resp_e2e","object":"response","status":"in_progress","model":"` + ledgerTestCodexModel + `","output":[]}}`
@@ -79,7 +91,9 @@ func (u *ledgerUpstream) received() []http.Header {
 	return append([]http.Header(nil), u.headers...)
 }
 
-func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerUpstream) {
+// newLedgerTestServer starts a proxy over the fake upstream. With overloadedCodex,
+// a preferred Codex credential rejects every stream at bootstrap.
+func newLedgerTestServer(t *testing.T, enabled bool, overloadedCodex ...bool) (*httptest.Server, *ledgerUpstream) {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	upstream := &ledgerUpstream{}
@@ -94,6 +108,7 @@ func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerU
 		AuthDir:          filepath.Join(tmp, "auth"),
 		RemoteManagement: proxyconfig.RemoteManagement{SecretKey: ledgerTestKey},
 		RequestLedger:    proxyconfig.RequestLedgerConfig{Enabled: enabled},
+		Codex:            proxyconfig.CodexConfig{StreamBootstrapBuffering: true},
 	}
 	if err := os.MkdirAll(cfg.AuthDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -109,10 +124,14 @@ func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerU
 		attrs["header:X-Echo-Tag"] = "$X-Usage-Tag"
 		return attrs
 	}
-	for _, a := range []*auth.Auth{
+	auths := []*auth.Auth{
 		{ID: "ledger-claude", Provider: "claude", Status: auth.StatusActive, Attributes: forwardTag(map[string]string{"api_key": "upstream-claude-key", "base_url": upstreamServer.URL})},
 		{ID: "ledger-codex", Provider: "codex", Status: auth.StatusActive, Attributes: forwardTag(map[string]string{"api_key": "upstream-codex-key", "base_url": upstreamServer.URL})},
-	} {
+	}
+	if len(overloadedCodex) > 0 && overloadedCodex[0] {
+		auths = append(auths, &auth.Auth{ID: "ledger-codex-overloaded", Provider: "codex", Status: auth.StatusActive, Attributes: map[string]string{"api_key": ledgerOverloadedCodexKey, "base_url": upstreamServer.URL, "priority": "10"}})
+	}
+	for _, a := range auths {
 		if _, err := manager.Register(context.Background(), a); err != nil {
 			t.Fatal(err)
 		}
@@ -398,10 +417,19 @@ func TestLedgerRecordsTranslatedResponseIDs(t *testing.T) {
 // A successful Anthropic /v1/messages passthrough row must carry the message id the
 // client received, so it can be linked to the turn that received it.
 func TestClaudeMessagesPassthroughRecordsDeliveredMessageID(t *testing.T) {
-	for _, stream := range []bool{false, true} {
-		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stream  bool
+		content string
+	}{
+		{"non-streaming", false, "hi"},
+		{"streaming", true, "hi"},
+		{"streaming with split data lines", true, "split-data"},
+	} {
+		stream := tc.stream
+		t.Run(tc.name, func(t *testing.T) {
 			proxy, _ := newLedgerTestServer(t, true)
-			body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel, stream)
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":%q}]}`, ledgerTestClaudeModel, stream, tc.content)
 			req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(body))
 			if err != nil {
 				t.Fatal(err)
@@ -446,10 +474,12 @@ func deliveredClaudeMessageID(t *testing.T, payload []byte, stream bool) string 
 		}
 		return message.ID
 	}
-	for _, line := range strings.Split(string(payload), "\n") {
-		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
-		if !ok {
-			continue
+	for _, block := range strings.Split(string(payload), "\n\n") {
+		var data []string
+		for _, line := range strings.Split(block, "\n") {
+			if value, ok := strings.CutPrefix(line, "data:"); ok {
+				data = append(data, strings.TrimPrefix(value, " "))
+			}
 		}
 		var event struct {
 			Type    string `json:"type"`
@@ -457,10 +487,46 @@ func deliveredClaudeMessageID(t *testing.T, payload []byte, stream bool) string 
 				ID string `json:"id"`
 			} `json:"message"`
 		}
-		if json.Unmarshal([]byte(strings.TrimSpace(data)), &event) == nil && event.Type == "message_start" && event.Message.ID != "" {
+		if json.Unmarshal([]byte(strings.Join(data, "\n")), &event) == nil && event.Type == "message_start" && event.Message.ID != "" {
 			return event.Message.ID
 		}
 	}
 	t.Fatalf("client stream has no message_start id: %s", payload)
 	return ""
+}
+
+// A Codex credential that rejects the stream at bootstrap fails over to the next
+// one. The failed attempt's row has no id, since its buffered response.created was
+// never delivered; the retry's row has the id the client received.
+func TestCodexBootstrapFailoverRowsUseDeliveredIDs(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, true, true)
+	body := fmt.Sprintf(`{"model":%q,"stream":true,"input":"hi"}`, ledgerTestCodexModel)
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Usage-Tag", ledgerTestTag)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || strings.Contains(string(payload), "resp_discarded") || !strings.Contains(string(payload), "resp_e2e") {
+		t.Fatalf("client response %d: %s", resp.StatusCode, payload)
+	}
+
+	page := waitForLedgerRows(t, proxy, 2)
+	if len(page.Requests) != 2 {
+		t.Fatalf("ledger rows = %d, want 2: %+v", len(page.Requests), page.Requests)
+	}
+	failed, delivered := page.Requests[0], page.Requests[1]
+	if !failed.Failed || failed.ResponseID != nil {
+		t.Fatalf("failed attempt row: failed=%t response_id=%v", failed.Failed, failed.ResponseID)
+	}
+	if delivered.Failed || delivered.ResponseID == nil || *delivered.ResponseID != "resp_e2e" {
+		t.Fatalf("delivered attempt row: failed=%t response_id=%v", delivered.Failed, delivered.ResponseID)
+	}
 }
