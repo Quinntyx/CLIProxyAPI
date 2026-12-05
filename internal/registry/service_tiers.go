@@ -9,15 +9,14 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 )
 
-// claudeFastModeModels are the Claude models Claude Code 2.1.333 prices for
-// fast mode (speed "fast"); other Claude models reject the field.
+// claudeFastModeModels are the Claude models Anthropic documents as accepting
+// speed "fast" (platform.claude.com/docs/en/build-with-claude/fast-mode).
+// Others reject the field, or, like claude-opus-4-6, run at standard speed.
 var claudeFastModeModels = map[string]struct{}{
-	"claude-opus-4-6":  {},
-	"claude-opus-4-7":  {},
-	"claude-opus-4-8":  {},
-	"claude-opus-5":    {},
-	"claude-opus-5-5":  {},
-	"claude-fable-5-2": {},
+	"claude-fable-5-2":  {},
+	"claude-mythos-5-2": {},
+	"claude-opus-5":     {},
+	"claude-opus-5-5":   {},
 }
 
 // codexServiceTiers caches the Codex client catalog's service tiers per slug
@@ -59,13 +58,6 @@ func modelServiceTiers(modelID string, registration *ModelRegistration) []any {
 		}
 	}
 	return nil
-}
-
-// ModelOffersSpeedTiers reports whether a registered model lists any service tier.
-func (r *ModelRegistry) ModelOffersSpeedTiers(modelID string) bool {
-	r.mutex.RLock()
-	defer r.mutex.RUnlock()
-	return len(modelServiceTiers(modelID, r.models[modelID])) > 0
 }
 
 // ClaudeSupportsFastMode reports whether a Claude model accepts speed "fast".
@@ -158,9 +150,8 @@ func parseCodexServiceTiers(data []byte) map[string][]any {
 var speedTierNames = map[string]string{servicetier.Fast: "Fast", servicetier.Ultrafast: "Ultrafast"}
 
 // routeSpeedTiersLocked pairs "<alias>:<tier>" routes with their "<alias>"
-// route. A paired tier alias is hidden from catalogs while its base alias is
-// listed, and the base alias lists the tier while the tier route has an
-// available target. Both stay routable.
+// route. A paired tier alias is hidden from catalogs, and the base alias lists
+// the tier while the tier route has an available target. Both stay routable.
 func (r *ModelRegistry) routeSpeedTiersLocked(now time.Time) (map[string][]any, map[string]struct{}) {
 	routes := make(map[string]ModelRoute, len(r.modelRoutes))
 	for _, route := range r.modelRoutes {
@@ -169,9 +160,6 @@ func (r *ModelRegistry) routeSpeedTiersLocked(now time.Time) (map[string][]any, 
 	var tiers map[string][]any
 	var hidden map[string]struct{}
 	for _, route := range r.modelRoutes {
-		if r.routeModelInfoLocked(route, now) == nil {
-			continue
-		}
 		for _, tier := range servicetier.Tiers {
 			tierRoute, paired := routes[servicetier.TierModel(route.Alias, tier)]
 			if !paired {

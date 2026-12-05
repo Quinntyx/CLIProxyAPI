@@ -3,7 +3,6 @@ package handlers
 import (
 	"strings"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
@@ -58,23 +57,17 @@ func bodyServiceTierLabel(rawJSON []byte) string {
 	return coreusage.AutoServiceTier
 }
 
-// slugNamesSpeedTier reports whether "<base>:<tier>" names a tier of base:
-// base is a model route, or a model whose upstream offers speed tiers. An
-// unpaired route alias or a provider's own model id with the suffix, such as
-// Inco's "<model>:fast" endpoints, is an ordinary model id.
+// slugNamesSpeedTier reports whether "<base>:<tier>" names a tier of base.
+// The full id wins when it is itself a model: an unpaired route alias, or a
+// provider's own model id with the suffix, such as Inco's "<model>:fast"
+// endpoints. A paired "<base>:<tier>" route is a tier of its base route.
 func (h *BaseAPIHandler) slugNamesSpeedTier(model, base string) bool {
 	name := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
-	baseName := strings.TrimSpace(thinking.ParseSuffix(base).ModelName)
-	baseRouted := false
 	if h != nil && h.Cfg != nil {
 		if _, routed := h.Cfg.LookupModelRoute(name); routed {
-			_, baseRouted = h.Cfg.LookupModelRoute(baseName)
+			_, baseRouted := h.Cfg.LookupModelRoute(strings.TrimSpace(thinking.ParseSuffix(base).ModelName))
 			return baseRouted
 		}
-		_, baseRouted = h.Cfg.LookupModelRoute(baseName)
 	}
-	if len(util.GetProviderName(name)) > 0 {
-		return false
-	}
-	return baseRouted || registry.GetGlobalRegistry().ModelOffersSpeedTiers(baseName)
+	return len(util.GetProviderName(name)) == 0
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -152,7 +153,14 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				return true
 			}
+			// Each turn carries its own tier: a "<model>:fast" slug on the
+			// session model, or the frame's service_tier/speed fields.
 			model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+			turnTier := servicetier.FromBody(payload)
+			if base, slugTier := servicetier.SplitModel(model); slugTier != "" && base == req.Model {
+				model, turnTier = base, slugTier
+				payload, _ = sjson.SetBytes(payload, "model", model)
+			}
 			if model != "" && model != req.Model && model != gjson.GetBytes(initial.originalPayload, "model").String() {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
@@ -192,6 +200,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextReq, nextOpts := req, opts
 			nextReq.Payload = payload
 			nextOpts.OriginalRequest = payload
+			nextOpts.Metadata = helps.WithSpeedTier(opts.Metadata, turnTier)
 			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts)
 			if errPrepare != nil {
 				fail(errPrepare)

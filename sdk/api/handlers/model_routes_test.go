@@ -284,10 +284,9 @@ func TestModelRouteTierWithoutRouteFallsBackToBaseRoute(t *testing.T) {
 	}
 }
 
-// Outside model routes, a ":fast" slug names a tier only on a model whose
-// upstream offers one (a Codex-only model here). A provider's own ":fast" model
-// id (Inco's endpoints) stays an ordinary model, and a slug on a model without
-// tiers is not invented into one.
+// Outside model routes, a ":fast" slug becomes the base model plus an owed
+// tier for the executor to express, whichever providers serve the model. A
+// provider's own ":fast" model id (Inco's endpoints) stays an ordinary model.
 func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 	alpha := &routeTestExecutor{execute: okBody}
 	beta := &routeTestExecutor{execute: okBody}
@@ -299,13 +298,18 @@ func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 		t.Fatalf("register codex: %v", err)
 	}
 	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.5"}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID) })
+	// A second provider for the same model does not change how the slug parses.
+	registry.GetGlobalRegistry().RegisterClient("route-alpha-gpt", "openai-compatible-alpha", []*registry.ModelInfo{{ID: "gpt-5.5"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient("route-alpha-gpt")
+	})
 
 	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "gpt-5.5:fast", []byte(`{"model":"gpt-5.5:fast"}`), ""); errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	calls := f.snapshot()
-	if len(calls) != 1 || calls[0].provider != "codex" || calls[0].model != "gpt-5.5" || calls[0].speedTier != "fast" || calls[0].requestedModel != "gpt-5.5" {
+	if len(calls) != 1 || calls[0].model != "gpt-5.5" || calls[0].speedTier != "fast" || calls[0].requestedModel != "gpt-5.5" {
 		t.Fatalf("native slug call = %+v", calls)
 	}
 
@@ -318,9 +322,6 @@ func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 		t.Fatalf("provider :fast id call = %+v", last)
 	}
 
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg == nil {
-		t.Fatalf("slug on a model without tiers ran: %+v", f.snapshot())
-	}
 }
 
 // A tier route whose targets all fail falls through to the base route, which

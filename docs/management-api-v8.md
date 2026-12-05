@@ -208,22 +208,23 @@ route is an ordinary alias.
 
 A request asks for a tier either way:
 
-- slug: `"model": "X:fast"` or `"X:ultrafast"`, where `X` is a model route or a
-  model that lists service tiers;
+- slug: `"model": "X:fast"` or `"X:ultrafast"`;
 - body: `service_tier` `fast` or `priority` (Fast), `ultrafast`, or Anthropic
   `speed: "fast"`. `default`, `auto`, `flex` or no field mean no speed tier.
 
-When both are present and disagree, the slug wins. A slug that is itself a provider
-model id, such as Inco's `deepseek-v4.1-flash:fast`, is that model. Plugin model
-routers see the request as sent; tiers resolve when no router takes it.
+When both are present and disagree, the slug wins. A slug that is itself a model is
+that model: a provider model id such as Inco's `deepseek-v4.1-flash:fast`, or an
+`X:fast` route without an `X` route. Plugin model routers see the request as sent,
+and whatever target they pick runs on the resolved model and tier.
 
 A routed model tries its `X:<tier>` route first and then the `X` route, which also
 serves a tier without its own route. Routed requests never carry `service_tier` or
 `speed` to a target. Codex receives `service_tier: "priority"`, or `"ultrafast"`
 where its catalog lists it. Claude models with fast mode receive `speed: "fast"`
 without `service_tier`; other Claude models get neither. Direct OpenAI-compatible
-providers receive the client's own fields unchanged. Responses, usage records and
-payload rules see the base model `X`. Usage records the client's `service_tier`
+providers receive the client's own fields unchanged, and token counting drops the
+tier. Responses, usage records and payload rules see the base model `X`; a payload
+rule for a tier route's traffic matches that route's target model. Usage records the client's `service_tier`
 value when it names the tier, otherwise the canonical tier (`fast`, `ultrafast`).
 With Home enabled, CLIProxyAPIHome owns routing and catalogs, and requests pass
 through without tier resolution.

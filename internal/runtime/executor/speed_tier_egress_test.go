@@ -147,3 +147,28 @@ func TestOpenAICompatExecutorKeepsClientServiceTier(t *testing.T) {
 		t.Fatalf("service_tier = %q, want priority: %s", got, gotBody)
 	}
 }
+
+// Token counting is the same for every tier, so a resolved tier leaves no
+// speed field on the count request; slug and body forms send the same body.
+func TestClaudeCountTokensDropsSpeedTier(t *testing.T) {
+	var body []byte
+	transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		body, _ = io.ReadAll(req.Body)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewReader([]byte(`{"input_tokens":3}`))),
+			Request:    req,
+		}, nil
+	})
+	ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+	auth := &cliproxyauth.Auth{ID: "count-speed-tier", Attributes: map[string]string{"api_key": "sk-ant-api03-count"}}
+	req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(`{"model":"claude-opus-5","speed":"fast","messages":[{"role":"user","content":"hi"}]}`)}
+	opts := speedTierOptions(sdktranslator.FormatClaude, "fast", false)
+	if _, err := NewClaudeExecutor(&config.Config{}).CountTokens(ctx, auth, req, opts); err != nil {
+		t.Fatalf("CountTokens error: %v", err)
+	}
+	if len(body) == 0 || gjson.GetBytes(body, "speed").Exists() {
+		t.Fatalf("count body = %s, want no speed", body)
+	}
+}

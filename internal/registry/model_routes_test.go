@@ -176,9 +176,9 @@ func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
 	}
 }
 
-// With its base route unavailable a paired tier alias stays listed, so the
-// working tier remains reachable.
-func TestModelRoutesTierAliasListedWhileBaseUnavailable(t *testing.T) {
+// A paired tier alias stays hidden by its configured pairing, even while the
+// base route has no available target.
+func TestModelRoutesTierAliasHiddenWhileBaseUnavailable(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("inco-key", "openai-compatible-inco", []*ModelInfo{{ID: "deepseek-v4.1-flash:fast", Object: "model", OwnedBy: "inco"}})
 	r.SetModelRoutes([]ModelRoute{
@@ -186,11 +186,10 @@ func TestModelRoutesTierAliasListedWhileBaseUnavailable(t *testing.T) {
 		{Alias: "base:fast", Targets: []ModelRouteTarget{{Provider: "inco", Model: "deepseek-v4.1-flash:fast"}}},
 	})
 	ids := availableIDs(r, "openai")
-	if _, ok := ids["base:fast"]; !ok {
-		t.Fatalf("tier alias hidden while base is unlisted: %v", ids)
-	}
-	if _, ok := ids["base"]; ok {
-		t.Fatalf("unavailable base listed: %v", ids)
+	for _, hidden := range []string{"base", "base:fast"} {
+		if _, ok := ids[hidden]; ok {
+			t.Fatalf("%q listed: %v", hidden, ids)
+		}
 	}
 }
 

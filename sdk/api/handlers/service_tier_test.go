@@ -14,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/tidwall/gjson"
 )
 
@@ -33,6 +34,25 @@ func TestPluginRouterSeesRequestedSpeedTierSlug(t *testing.T) {
 		t.Fatalf("router request = %+v, want the client slug", host.lastReq)
 	}
 	if calls := f.snapshot(); len(calls) != 1 || calls[0].model != "deepseek-v4.1-flash:fast" {
+		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+// A plugin router that picks a built-in provider still gets the resolved base
+// model and owed tier.
+func TestPluginRouterProviderDecisionKeepsSpeedTier(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: okBody}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+	f.handler.SetModelRouterHost(&handlerModelRouterTestHost{hasRouters: true, route: func(context.Context, pluginapi.ModelRouteRequest, string) (pluginapi.ModelRouteResponse, bool) {
+		return pluginapi.ModelRouteResponse{TargetKind: pluginapi.ModelRouteTargetProvider, Target: "beta"}, true
+	}})
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "glm-5.3-flash" || calls[0].speedTier != "fast" {
 		t.Fatalf("calls = %+v", calls)
 	}
 }

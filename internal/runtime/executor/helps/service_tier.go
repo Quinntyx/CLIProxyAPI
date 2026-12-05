@@ -45,3 +45,27 @@ func ApplyClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options, model stri
 	}
 	return body
 }
+
+// DropSpeedTier removes the client tier fields when a tier is owed, for
+// requests such as token counting that a tier does not change.
+func DropSpeedTier(body []byte, opts cliproxyexecutor.Options) []byte {
+	if owedSpeedTier(opts) == "" {
+		return body
+	}
+	return servicetier.StripBody(body)
+}
+
+// WithSpeedTier returns a copy of the execution metadata owing tier, or no
+// tier when tier is empty, for a follow-up turn that carries its own tier.
+func WithSpeedTier(metadata map[string]any, tier string) map[string]any {
+	out := make(map[string]any, len(metadata)+1)
+	for key, value := range metadata {
+		out[key] = value
+	}
+	if tier == "" {
+		delete(out, cliproxyexecutor.SpeedTierMetadataKey)
+	} else {
+		out[cliproxyexecutor.SpeedTierMetadataKey] = tier
+	}
+	return out
+}
