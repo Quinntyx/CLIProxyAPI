@@ -300,14 +300,14 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if execOptions.modelRoute != nil {
 		originalRequestedModel = execOptions.modelRoute.Alias
 	} else {
-		modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
-		originalRequestedModel = modelName
 		var preparedRoute bool
 		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
 		if !preparedRoute {
 			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, execOptions)
 		}
 		if routeDecision == (modelRouteDecision{}) {
+			modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
+			originalRequestedModel = modelName
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
 				routedBody := modelRouteBody(rawJSON)
 				return h.streamModelRoute(ctx, targets, func(target modelRouteTarget) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {

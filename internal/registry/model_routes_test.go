@@ -150,6 +150,9 @@ func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
 	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast" {
 		t.Fatalf("before refresh = %q", got)
 	}
+	if got := CodexServiceTier("gpt-5.5", "ultrafast"); got != "priority" {
+		t.Fatalf("CodexServiceTier before refresh = %q, want priority", got)
+	}
 
 	var catalog map[string]any
 	if err := json.Unmarshal(original, &catalog); err != nil {
@@ -167,5 +170,35 @@ func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
 	}
 	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast,ultrafast:Ultrafast" {
 		t.Fatalf("after refresh = %q", got)
+	}
+	if got := CodexServiceTier("gpt-5.5", "ultrafast"); got != "ultrafast" {
+		t.Fatalf("CodexServiceTier after refresh = %q, want ultrafast", got)
+	}
+}
+
+// With its base route unavailable a paired tier alias stays listed, so the
+// working tier remains reachable.
+func TestModelRoutesTierAliasListedWhileBaseUnavailable(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("inco-key", "openai-compatible-inco", []*ModelInfo{{ID: "deepseek-v4.1-flash:fast", Object: "model", OwnedBy: "inco"}})
+	r.SetModelRoutes([]ModelRoute{
+		{Alias: "base", Targets: []ModelRouteTarget{{Provider: "openrouter", Model: "z-ai/glm-5.3-flash"}}},
+		{Alias: "base:fast", Targets: []ModelRouteTarget{{Provider: "inco", Model: "deepseek-v4.1-flash:fast"}}},
+	})
+	ids := availableIDs(r, "openai")
+	if _, ok := ids["base:fast"]; !ok {
+		t.Fatalf("tier alias hidden while base is unlisted: %v", ids)
+	}
+	if _, ok := ids["base"]; ok {
+		t.Fatalf("unavailable base listed: %v", ids)
+	}
+}
+
+// A Claude model exposed under an OAuth alias keeps the canonical model's tier.
+func TestClaudeAliasKeepsFastTier(t *testing.T) {
+	r := newTestModelRegistry()
+	r.RegisterClient("claude-key", "claude", []*ModelInfo{{ID: "opus-alias", MetadataModelID: "claude-opus-5"}})
+	if got := serviceTierIDs(availableIDs(r, "openai")["opus-alias"]); got != "fast:Fast" {
+		t.Fatalf("aliased Claude service_tiers = %q", got)
 	}
 }

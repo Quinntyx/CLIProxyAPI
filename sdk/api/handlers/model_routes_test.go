@@ -183,14 +183,15 @@ func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
 		name  string
 		model string
 		body  string
+		usage string
 	}{
-		{name: "slug", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast"}`},
-		{name: "service_tier fast", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"fast"}`},
-		{name: "service_tier priority", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"priority"}`},
-		{name: "anthropic speed", model: "my-custom-model", body: `{"model":"my-custom-model","speed":"fast"}`},
+		{name: "slug", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast"}`, usage: "fast"},
+		{name: "service_tier fast", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"fast"}`, usage: "fast"},
+		{name: "service_tier priority", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"priority"}`, usage: "priority"},
+		{name: "anthropic speed", model: "my-custom-model", body: `{"model":"my-custom-model","speed":"fast"}`, usage: "fast"},
 		// Both forms present: the slug wins over a disagreeing body tier.
-		{name: "slug wins over body default", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"default"}`},
-		{name: "slug wins over body ultrafast", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"ultrafast"}`},
+		{name: "slug wins over body default", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"default"}`, usage: "fast"},
+		{name: "slug wins over body ultrafast", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"ultrafast"}`, usage: "fast"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -210,8 +211,8 @@ func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
 				t.Fatalf("calls = %+v", calls)
 			}
 			call := calls[0]
-			if call.requestedModel != "my-custom-model" || call.serviceTier != "fast" {
-				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, fast)", call.requestedModel, call.serviceTier)
+			if call.requestedModel != "my-custom-model" || call.serviceTier != tc.usage {
+				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, %s)", call.requestedModel, call.serviceTier, tc.usage)
 			}
 			if call.speedTier != nil {
 				t.Fatalf("tier route target still owes speed tier %v", call.speedTier)
@@ -283,19 +284,28 @@ func TestModelRouteTierWithoutRouteFallsBackToBaseRoute(t *testing.T) {
 	}
 }
 
-// Outside model routes, a ":fast" slug on a native model becomes the base
-// model plus an owed tier, while a provider's own ":fast" model id (Inco's
-// endpoints) is an ordinary model.
+// Outside model routes, a ":fast" slug names a tier only on a model whose
+// upstream offers one (a Codex-only model here). A provider's own ":fast" model
+// id (Inco's endpoints) stays an ordinary model, and a slug on a model without
+// tiers is not invented into one.
 func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 	alpha := &routeTestExecutor{execute: okBody}
 	beta := &routeTestExecutor{execute: okBody}
 	f := newRouteFixture(t, alpha, beta, testRoutes)
+	codex := &routeTestExecutor{id: "codex", mu: f.mu, calls: f.calls, execute: okBody}
+	f.handler.AuthManager.RegisterExecutor(codex)
+	codexAuth := &coreauth.Auth{ID: "route-codex-auth", Provider: "codex", Status: coreauth.StatusActive}
+	if _, err := f.handler.AuthManager.Register(context.Background(), codexAuth); err != nil {
+		t.Fatalf("register codex: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.5"}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID) })
 
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg != nil {
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "gpt-5.5:fast", []byte(`{"model":"gpt-5.5:fast"}`), ""); errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	calls := f.snapshot()
-	if len(calls) != 1 || calls[0].model != "glm-5.3-flash" || calls[0].speedTier != "fast" || calls[0].requestedModel != "glm-5.3-flash" {
+	if len(calls) != 1 || calls[0].provider != "codex" || calls[0].model != "gpt-5.5" || calls[0].speedTier != "fast" || calls[0].requestedModel != "gpt-5.5" {
 		t.Fatalf("native slug call = %+v", calls)
 	}
 
@@ -306,6 +316,29 @@ func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 	last := calls[len(calls)-1]
 	if last.model != "deepseek-v4.1-flash:fast" || last.speedTier != nil || last.serviceTier != "auto" {
 		t.Fatalf("provider :fast id call = %+v", last)
+	}
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg == nil {
+		t.Fatalf("slug on a model without tiers ran: %+v", f.snapshot())
+	}
+}
+
+// A tier route whose targets all fail falls through to the base route, which
+// still owes the tier.
+func TestModelRouteTierRouteFailsOverToBaseRoute(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
+		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, `{"error":{"message":"overloaded"}}`)
+	}}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	last := calls[len(calls)-1]
+	if calls[0].model != "deepseek-v4.1-flash:fast" || last.provider != "openai-compatible-alpha" || last.speedTier != "fast" {
+		t.Fatalf("calls = %+v, want tier target then base route owing fast", calls)
 	}
 }
 

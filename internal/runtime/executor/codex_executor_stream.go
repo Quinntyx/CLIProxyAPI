@@ -56,7 +56,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if err != nil {
 		return nil, err
 	}
-	body = helps.ApplyRequestSpeedTier(body, opts, helps.SpeedTierCodex)
+	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	body, _ = sjson.DeleteBytes(body, "previous_response_id")

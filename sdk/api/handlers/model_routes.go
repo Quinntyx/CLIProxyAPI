@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"golang.org/x/net/context"
@@ -33,8 +34,8 @@ type modelRouteTarget struct {
 }
 
 // resolveModelRoute returns the ordered targets for a configured alias. A
-// requested speed tier selects the paired "<alias>:<tier>" route when one is
-// configured and otherwise falls back to the base route. Nested target
+// requested speed tier tries the paired "<alias>:<tier>" route's targets
+// first, then the base route's. Nested target
 // executions, forced-provider executions and Home mode never re-route.
 func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelExecutionOptions) ([]modelRouteTarget, bool) {
 	if h == nil || h.Cfg == nil || len(h.Cfg.ModelRoutes) == 0 || execOptions.modelRoute != nil {
@@ -61,13 +62,20 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 		alias = strings.TrimSpace(parsed.ModelName)
 		suffix = parsed.RawSuffix
 	}
-	speedTier := execOptions.speedTier.apply
-	if speedTier != "" {
-		if tierRoute, okTier := h.Cfg.LookupModelRoute(alias + ":" + speedTier); okTier {
-			route, speedTier = tierRoute, ""
+	targets := make([]modelRouteTarget, 0, len(route.Targets))
+	if tier := execOptions.speedTier.apply; tier != "" {
+		if tierRoute, okTier := h.Cfg.LookupModelRoute(servicetier.TierModel(alias, tier)); okTier {
+			targets = h.appendModelRouteTargets(targets, tierRoute, alias, suffix, "")
 		}
 	}
-	targets := make([]modelRouteTarget, 0, len(route.Targets))
+	// The base route serves a request without a tier, a tier without its own
+	// route, and a tier route whose targets all failed; the tier stays owed.
+	targets = h.appendModelRouteTargets(targets, route, alias, suffix, execOptions.speedTier.apply)
+	return targets, len(targets) > 0
+}
+
+// appendModelRouteTargets resolves one route's targets under the base alias.
+func (h *BaseAPIHandler) appendModelRouteTargets(targets []modelRouteTarget, route config.ModelRoute, alias, suffix, speedTier string) []modelRouteTarget {
 	for _, target := range route.Targets {
 		model := target.Model
 		if suffix != "" {
@@ -81,7 +89,7 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 			SpeedTier: speedTier,
 		})
 	}
-	return targets, len(targets) > 0
+	return targets
 }
 
 // modelRouteProviderKey prefers an OpenAI-compatible provider with the

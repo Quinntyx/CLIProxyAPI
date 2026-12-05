@@ -50,10 +50,10 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 	if execOptions.modelRoute != nil {
 		originalRequestedModel = execOptions.modelRoute.Alias
 	} else {
-		modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
-		originalRequestedModel = modelName
 		routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, false, execOptions)
 		if routeDecision == (modelRouteDecision{}) {
+			modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
+			originalRequestedModel = modelName
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
 				routedBody := modelRouteBody(rawJSON)
 				return h.executeModelRoute(ctx, targets, func(target modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage) {
@@ -145,10 +145,10 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 	if execOptions.modelRoute != nil {
 		originalRequestedModel = execOptions.modelRoute.Alias
 	} else {
-		modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
-		originalRequestedModel = modelName
 		routeDecision = h.applyModelRouter(ctx, handlerType, modelName, rawJSON, false, execOptions)
 		if routeDecision == (modelRouteDecision{}) {
+			modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
+			originalRequestedModel = modelName
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
 				routedBody := modelRouteBody(rawJSON)
 				return h.executeModelRoute(ctx, targets, func(target modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage) {

@@ -159,6 +159,7 @@ func (e *ClaudeExecutor) countTokensUpstream(ctx context.Context, auth *cliproxy
 	if errThinking != nil {
 		return cliproxyexecutor.Response{}, errThinking
 	}
+	body = helps.ApplyClaudeSpeedTier(body, opts, upstreamModel)
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
 		body = rebuildMidSystemMessagesToTopLevel(body)
 	}

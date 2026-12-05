@@ -184,8 +184,8 @@ Targets are tried in order with each provider's own credentials, retries, and
 cooldowns. Credential, quota, availability, and upstream errors move to the next
 target; caller request errors and cancellation stop. A streamed response that has
 produced output is never switched. Responses, usage records, and payload rules keep
-the alias as the requested model, and the alias appears in model catalogs while one
-of its targets is available. Target `params` are applied before `requests.payload`
+the alias, without a speed tier suffix, as the requested model, and the alias appears
+in model catalogs while one of its targets is available. Target `params` are applied before `requests.payload`
 rules on OpenAI-compatible providers.
 
 ### Service tiers
@@ -202,25 +202,31 @@ Each tier is `{"id", "name", "description"?}`. Codex models list the tiers of th
 Codex client catalog (`priority`, plus `ultrafast` where the catalog offers it) when
 Codex is the only provider serving them. Claude models with fast mode list `fast`.
 A route alias `X` lists `fast` while a route `X:fast` is also configured and has an
-available target. Such a paired `X:fast` alias, or `X:ultrafast`, is left out of
-both lists but stays routable. An `X:fast` route without an `X` route is an ordinary
-alias.
+available target. A paired `X:fast` alias, or `X:ultrafast`, is left out of both
+lists while `X` is listed, and stays routable. An `X:fast` route without an `X`
+route is an ordinary alias.
 
 A request asks for a tier either way:
 
-- slug: `"model": "X:fast"` or `"X:ultrafast"`;
+- slug: `"model": "X:fast"` or `"X:ultrafast"`, where `X` is a model route or a
+  model that lists service tiers;
 - body: `service_tier` `fast` or `priority` (Fast), `ultrafast`, or Anthropic
   `speed: "fast"`. `default`, `auto`, `flex` or no field mean no speed tier.
 
 When both are present and disagree, the slug wins. A slug that is itself a provider
-model id, such as Inco's `deepseek-v4.1-flash:fast`, is that model.
+model id, such as Inco's `deepseek-v4.1-flash:fast`, is that model. Plugin model
+routers see the request as sent; tiers resolve when no router takes it.
 
-A routed model dispatches a tier to its `X:<tier>` route and falls back to the `X`
-route when that tier has none. Routed requests never carry `service_tier` or `speed`
-to a target. Codex receives `service_tier: "priority"` or `"ultrafast"`, Claude
-receives `speed: "fast"` without `service_tier`, and other OpenAI-compatible
-upstreams receive neither field. Responses and usage records name the base model,
-and usage records the tier as the service tier.
+A routed model tries its `X:<tier>` route first and then the `X` route, which also
+serves a tier without its own route. Routed requests never carry `service_tier` or
+`speed` to a target. Codex receives `service_tier: "priority"`, or `"ultrafast"`
+where its catalog lists it. Claude models with fast mode receive `speed: "fast"`
+without `service_tier`; other Claude models get neither. Direct OpenAI-compatible
+providers receive the client's own fields unchanged. Responses, usage records and
+payload rules see the base model `X`. Usage records the client's `service_tier`
+value when it names the tier, otherwise the canonical tier (`fast`, `ultrafast`).
+With Home enabled, CLIProxyAPIHome owns routing and catalogs, and requests pass
+through without tier resolution.
 
 ## OAuth
 

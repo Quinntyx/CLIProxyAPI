@@ -20,6 +20,9 @@ const (
 // Tiers lists the canonical tiers in the order catalogs present them.
 var Tiers = []string{Fast, Ultrafast}
 
+// bodyFields are the request body fields that carry a client tier.
+var bodyFields = []string{"service_tier", "speed"}
+
 // SplitModel splits a "<base>:<tier>" model id into its base and canonical tier.
 // A thinking suffix such as "(high)" stays on the base. Ids without a tier
 // suffix return the input unchanged and an empty tier.
@@ -36,18 +39,19 @@ func SplitModel(model string) (string, string) {
 	return model, ""
 }
 
-// FromBody reads the tier a request body asks for. service_tier "fast" or
-// "priority" and Anthropic speed "fast" mean Fast; "ultrafast" means Ultrafast.
-// "default", "auto", "flex" and anything else mean no speed tier.
+// TierModel returns the "<base>:<tier>" model id of a tier.
+func TierModel(base, tier string) string {
+	return base + ":" + tier
+}
+
+// FromBody reads the tier a request body asks for: service_tier per
+// FromServiceTier, or Anthropic speed "fast" for Fast.
 func FromBody(body []byte) string {
 	if len(body) == 0 {
 		return ""
 	}
-	switch strings.ToLower(strings.TrimSpace(gjson.GetBytes(body, "service_tier").String())) {
-	case "fast", "priority":
-		return Fast
-	case "ultrafast":
-		return Ultrafast
+	if tier := FromServiceTier(gjson.GetBytes(body, "service_tier").String()); tier != "" {
+		return tier
 	}
 	if strings.EqualFold(strings.TrimSpace(gjson.GetBytes(body, "speed").String()), "fast") {
 		return Fast
@@ -55,9 +59,37 @@ func FromBody(body []byte) string {
 	return ""
 }
 
+// FromServiceTier maps a service_tier value to a canonical tier: "fast" and
+// "priority" mean Fast and "ultrafast" means Ultrafast. "default", "auto",
+// "flex" and anything else mean no speed tier.
+func FromServiceTier(value string) string {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "fast", "priority":
+		return Fast
+	case "ultrafast":
+		return Ultrafast
+	}
+	return ""
+}
+
+// CopyBody copies the client tier fields from src into dst, for request
+// adapters that rebuild a body from selected fields.
+func CopyBody(dst, src []byte) []byte {
+	for _, path := range bodyFields {
+		value := gjson.GetBytes(src, path)
+		if !value.Exists() {
+			continue
+		}
+		if updated, errSet := sjson.SetRawBytes(dst, path, []byte(value.Raw)); errSet == nil {
+			dst = updated
+		}
+	}
+	return dst
+}
+
 // StripBody returns the body without the client tier fields. The input is not modified.
 func StripBody(body []byte) []byte {
-	for _, path := range []string{"service_tier", "speed"} {
+	for _, path := range bodyFields {
 		if !gjson.GetBytes(body, path).Exists() {
 			continue
 		}

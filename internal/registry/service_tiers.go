@@ -46,19 +46,45 @@ func modelServiceTiers(modelID string, registration *ModelRegistration) []any {
 	if registration == nil || registration.Info == nil {
 		return nil
 	}
+	canonical := strings.TrimSpace(registration.Info.MetadataModelID)
+	if canonical == "" {
+		canonical = modelID
+	}
 	switch soleProvider(registration) {
 	case "codex":
-		slug := strings.TrimSpace(registration.Info.MetadataModelID)
-		if slug == "" {
-			slug = modelID
-		}
-		return codexClientServiceTiers(slug)
+		return codexClientServiceTiers(canonical)
 	case "claude":
-		if _, ok := claudeFastModeModels[modelID]; ok {
-			return []any{serviceTierEntry(servicetier.Fast, "Fast", "")}
+		if ClaudeSupportsFastMode(canonical) {
+			return []any{serviceTierEntry(servicetier.Fast, speedTierNames[servicetier.Fast], "")}
 		}
 	}
 	return nil
+}
+
+// ModelOffersSpeedTiers reports whether a registered model lists any service tier.
+func (r *ModelRegistry) ModelOffersSpeedTiers(modelID string) bool {
+	r.mutex.RLock()
+	defer r.mutex.RUnlock()
+	return len(modelServiceTiers(modelID, r.models[modelID])) > 0
+}
+
+// ClaudeSupportsFastMode reports whether a Claude model accepts speed "fast".
+func ClaudeSupportsFastMode(model string) bool {
+	_, ok := claudeFastModeModels[strings.TrimSpace(model)]
+	return ok
+}
+
+// CodexServiceTier returns the Codex service_tier value for a canonical tier:
+// "ultrafast" where the Codex catalog lists it for the model, otherwise "priority".
+func CodexServiceTier(model, tier string) string {
+	if tier == servicetier.Ultrafast {
+		for _, entry := range codexClientServiceTiers(strings.TrimSpace(model)) {
+			if entryMap, _ := entry.(map[string]any); entryMap["id"] == servicetier.Ultrafast {
+				return servicetier.Ultrafast
+			}
+		}
+	}
+	return "priority"
 }
 
 // soleProvider returns the only provider with active clients for a model, or "".
@@ -80,12 +106,13 @@ func soleProvider(registration *ModelRegistration) string {
 // lists for a slug. The catalog is the upstream's own statement of which
 // tiers (priority, and ultrafast where offered) each model supports.
 func codexClientServiceTiers(slug string) []any {
-	data, revision := GetCodexClientModelsSnapshot()
+	revision := GetCodexClientModelsRevision()
 	codexServiceTiers.mu.Lock()
 	defer codexServiceTiers.mu.Unlock()
 	if !codexServiceTiers.loaded || codexServiceTiers.revision != revision {
+		data, snapshotRevision := GetCodexClientModelsSnapshot()
 		codexServiceTiers.bySlug = parseCodexServiceTiers(data)
-		codexServiceTiers.revision = revision
+		codexServiceTiers.revision = snapshotRevision
 		codexServiceTiers.loaded = true
 	}
 	tiers := codexServiceTiers.bySlug[slug]
@@ -131,8 +158,9 @@ func parseCodexServiceTiers(data []byte) map[string][]any {
 var speedTierNames = map[string]string{servicetier.Fast: "Fast", servicetier.Ultrafast: "Ultrafast"}
 
 // routeSpeedTiersLocked pairs "<alias>:<tier>" routes with their "<alias>"
-// route. Paired tier aliases stay routable but are hidden from catalogs; the
-// base alias lists the tier while the tier route has an available target.
+// route. A paired tier alias is hidden from catalogs while its base alias is
+// listed, and the base alias lists the tier while the tier route has an
+// available target. Both stay routable.
 func (r *ModelRegistry) routeSpeedTiersLocked(now time.Time) (map[string][]any, map[string]struct{}) {
 	routes := make(map[string]ModelRoute, len(r.modelRoutes))
 	for _, route := range r.modelRoutes {
@@ -141,8 +169,11 @@ func (r *ModelRegistry) routeSpeedTiersLocked(now time.Time) (map[string][]any, 
 	var tiers map[string][]any
 	var hidden map[string]struct{}
 	for _, route := range r.modelRoutes {
+		if r.routeModelInfoLocked(route, now) == nil {
+			continue
+		}
 		for _, tier := range servicetier.Tiers {
-			tierRoute, paired := routes[route.Alias+":"+tier]
+			tierRoute, paired := routes[servicetier.TierModel(route.Alias, tier)]
 			if !paired {
 				continue
 			}

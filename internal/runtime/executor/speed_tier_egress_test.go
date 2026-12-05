@@ -25,8 +25,8 @@ func speedTierOptions(source sdktranslator.Format, tier string, stream bool) cli
 }
 
 // An OpenAI Chat request whose tier came from a ":fast" slug or a non-Codex
-// tier id ("fast") reaches Codex as service_tier priority, or ultrafast, and a
-// configured payload rule still has the last word.
+// tier id ("fast") reaches Codex as service_tier priority, and a configured
+// payload rule still has the last word.
 func TestCodexExecutorWritesSpeedTierAsServiceTier(t *testing.T) {
 	const chat = `{"model":"gpt-5.5","service_tier":"fast","messages":[{"role":"user","content":"hi"}]}`
 	cases := []struct {
@@ -38,7 +38,8 @@ func TestCodexExecutorWritesSpeedTierAsServiceTier(t *testing.T) {
 	}{
 		{name: "fast", tier: "fast", want: "priority"},
 		{name: "fast stream", tier: "fast", stream: true, want: "priority"},
-		{name: "ultrafast", tier: "ultrafast", want: "ultrafast"},
+		// gpt-5.5's catalog entry offers priority only, so Ultrafast degrades to it.
+		{name: "ultrafast without catalog support", tier: "ultrafast", want: "priority"},
 		{name: "payload rule wins", tier: "fast", override: "flex", want: "flex"},
 	}
 	for _, tc := range cases {
@@ -76,7 +77,18 @@ func TestCodexExecutorWritesSpeedTierAsServiceTier(t *testing.T) {
 // Native Claude receives the tier as speed "fast" with the fast-mode beta, and
 // never the OpenAI service_tier field it does not accept.
 func TestClaudeExecutorWritesSpeedTierAsSpeed(t *testing.T) {
-	for _, stream := range []bool{false, true} {
+	cases := []struct {
+		model    string
+		stream   bool
+		wantFast bool
+	}{
+		{model: "claude-opus-5", wantFast: true},
+		{model: "claude-opus-5", stream: true, wantFast: true},
+		// Models without fast mode reject speed, so the tier is dropped.
+		{model: "claude-sonnet-4-6"},
+	}
+	for _, tc := range cases {
+		stream := tc.stream
 		var body []byte
 		var betas string
 		transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
@@ -95,7 +107,7 @@ func TestClaudeExecutorWritesSpeedTierAsSpeed(t *testing.T) {
 		})
 		ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
 		auth := &cliproxyauth.Auth{ID: "speed-tier-test", Attributes: map[string]string{"api_key": "sk-ant-api03-speed-tier"}}
-		req := cliproxyexecutor.Request{Model: "claude-opus-5", Payload: []byte(`{"model":"claude-opus-5","max_tokens":16,"service_tier":"priority","messages":[{"role":"user","content":"hi"}]}`)}
+		req := cliproxyexecutor.Request{Model: tc.model, Payload: []byte(`{"model":"` + tc.model + `","max_tokens":16,"service_tier":"priority","messages":[{"role":"user","content":"hi"}]}`)}
 		opts := speedTierOptions(sdktranslator.FormatOpenAI, "fast", stream)
 		executor := NewClaudeExecutor(&config.Config{})
 		if stream {
@@ -103,55 +115,35 @@ func TestClaudeExecutorWritesSpeedTierAsSpeed(t *testing.T) {
 		} else {
 			_, _ = executor.Execute(ctx, auth, req, opts)
 		}
-		if got := gjson.GetBytes(body, "speed").String(); got != "fast" {
-			t.Fatalf("stream=%v speed = %q, want fast: %s", stream, got, body)
+		if got := gjson.GetBytes(body, "speed").String(); (got == "fast") != tc.wantFast {
+			t.Fatalf("%s stream=%v speed = %q, want fast=%v: %s", tc.model, stream, got, tc.wantFast, body)
 		}
 		if gjson.GetBytes(body, "service_tier").Exists() {
-			t.Fatalf("stream=%v service_tier reached Claude: %s", stream, body)
+			t.Fatalf("%s stream=%v service_tier reached Claude: %s", tc.model, stream, body)
 		}
-		if !strings.Contains(betas, claudeFastModeBeta) {
-			t.Fatalf("stream=%v betas = %q, missing %s", stream, betas, claudeFastModeBeta)
+		if strings.Contains(betas, claudeFastModeBeta) != tc.wantFast {
+			t.Fatalf("%s stream=%v betas = %q, want %s=%v", tc.model, stream, betas, claudeFastModeBeta, tc.wantFast)
 		}
 	}
 }
 
-// OpenAI-compatible upstreams have no speed tier: the client fields are removed,
-// while route params and payload rules applied afterwards still set them.
-func TestOpenAICompatExecutorStripsSpeedTierFields(t *testing.T) {
-	cases := []struct {
-		name   string
-		params map[string]any
-		want   string
-	}{
-		{name: "stripped"},
-		{name: "route params still apply", params: map[string]any{"service_tier": "flex"}, want: "flex"},
+// A direct OpenAI-compatible provider, such as api.openai.com, keeps the
+// client's own service_tier: only model routes strip tier fields.
+func TestOpenAICompatExecutorKeepsClientServiceTier(t *testing.T) {
+	var gotBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	defer server.Close()
+	executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
+	auth := &cliproxyauth.Auth{Provider: "openai-compatibility", Attributes: map[string]string{"base_url": server.URL + "/v1", "api_key": "test"}}
+	req := cliproxyexecutor.Request{Model: "gpt-5", Payload: []byte(`{"model":"gpt-5","service_tier":"priority","messages":[{"role":"user","content":"hi"}]}`)}
+	if _, err := executor.Execute(context.Background(), auth, req, speedTierOptions(sdktranslator.FormatOpenAI, "fast", false)); err != nil {
+		t.Fatalf("Execute error: %v", err)
 	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var gotBody []byte
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				gotBody, _ = io.ReadAll(r.Body)
-				w.Header().Set("Content-Type", "application/json")
-				_, _ = w.Write([]byte(`{"id":"chatcmpl_1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
-			}))
-			defer server.Close()
-			executor := NewOpenAICompatExecutor("openai-compatibility", &config.Config{})
-			auth := &cliproxyauth.Auth{Provider: "openai-compatibility", Attributes: map[string]string{"base_url": server.URL + "/v1", "api_key": "test"}}
-			opts := speedTierOptions(sdktranslator.FormatOpenAI, "fast", false)
-			if tc.params != nil {
-				opts.Metadata[cliproxyexecutor.ModelRouteParamsMetadataKey] = tc.params
-			}
-			req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash", Payload: []byte(`{"model":"deepseek-v4.1-flash","service_tier":"fast","speed":"fast","messages":[{"role":"user","content":"hi"}]}`)}
-			if _, err := executor.Execute(context.Background(), auth, req, opts); err != nil {
-				t.Fatalf("Execute error: %v", err)
-			}
-			if gjson.GetBytes(gotBody, "speed").Exists() {
-				t.Fatalf("speed reached upstream: %s", gotBody)
-			}
-			tier := gjson.GetBytes(gotBody, "service_tier")
-			if tc.want == "" && tier.Exists() || tc.want != "" && tier.String() != tc.want {
-				t.Fatalf("service_tier = %s, want %q", tier.Raw, tc.want)
-			}
-		})
+	if got := gjson.GetBytes(gotBody, "service_tier").String(); got != "priority" {
+		t.Fatalf("service_tier = %q, want priority: %s", got, gotBody)
 	}
 }

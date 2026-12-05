@@ -35,3 +35,10 @@ func TestFromBody(t *testing.T) {
 		}
 	}
 }
+
+func TestCopyBody(t *testing.T) {
+	out := CopyBody([]byte(`{"model":"X"}`), []byte(`{"service_tier":"priority","speed":"fast","other":1}`))
+	if string(out) != `{"model":"X","service_tier":"priority","speed":"fast"}` {
+		t.Fatalf("CopyBody = %s", out)
+	}
+}

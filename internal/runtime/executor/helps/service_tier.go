@@ -1,47 +1,46 @@
 package helps
 
 import (
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/tidwall/sjson"
 )
 
-// SpeedTierForm is how an upstream expects a speed tier in its request body.
-type SpeedTierForm int
-
-const (
-	// SpeedTierUnsupported upstreams get no tier fields at all.
-	SpeedTierUnsupported SpeedTierForm = iota
-	// SpeedTierCodex upstreams take service_tier "priority" or "ultrafast".
-	SpeedTierCodex
-	// SpeedTierClaude upstreams take speed "fast" and no service_tier.
-	SpeedTierClaude
-)
-
-// ApplyRequestSpeedTier writes the request's canonical speed tier in the
-// upstream's own form, replacing whatever tier fields translation carried over.
-// It does nothing when no tier is owed upstream. Callers invoke it after
-// translation and before route params and user payload rules.
-func ApplyRequestSpeedTier(body []byte, opts cliproxyexecutor.Options, form SpeedTierForm) []byte {
+// owedSpeedTier returns the canonical tier the executor still has to express.
+func owedSpeedTier(opts cliproxyexecutor.Options) string {
 	tier, _ := opts.Metadata[cliproxyexecutor.SpeedTierMetadataKey].(string)
+	return tier
+}
+
+// ApplyCodexSpeedTier writes an owed speed tier as Codex service_tier,
+// replacing whatever tier fields translation carried over. Callers invoke it
+// after translation and before user payload rules.
+func ApplyCodexSpeedTier(body []byte, opts cliproxyexecutor.Options, model string) []byte {
+	tier := owedSpeedTier(opts)
 	if tier == "" || len(body) == 0 {
 		return body
 	}
 	body = servicetier.StripBody(body)
-	path, value := "", ""
-	switch form {
-	case SpeedTierCodex:
-		path, value = "service_tier", "priority"
-		if tier == servicetier.Ultrafast {
-			value = servicetier.Ultrafast
-		}
-	case SpeedTierClaude:
-		// Anthropic has a single fast tier, so Ultrafast degrades to it.
-		path, value = "speed", "fast"
-	default:
+	if updated, errSet := sjson.SetBytes(body, "service_tier", registry.CodexServiceTier(model, tier)); errSet == nil {
+		body = updated
+	}
+	return body
+}
+
+// ApplyClaudeSpeedTier writes an owed speed tier as Anthropic speed "fast" on
+// models with fast mode, and drops it on models without, which reject the
+// field. Anthropic has one fast tier, so Ultrafast degrades to it. Callers
+// invoke it after translation and before user payload rules.
+func ApplyClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options, model string) []byte {
+	if owedSpeedTier(opts) == "" || len(body) == 0 {
 		return body
 	}
-	if updated, errSet := sjson.SetBytes(body, path, value); errSet == nil {
+	body = servicetier.StripBody(body)
+	if !registry.ClaudeSupportsFastMode(model) {
+		return body
+	}
+	if updated, errSet := sjson.SetBytes(body, "speed", "fast"); errSet == nil {
 		body = updated
 	}
 	return body
