@@ -53,6 +53,14 @@ type Record struct {
 	ResponseServiceTier string
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
+	// ResponseID is the response id as delivered to the client, empty when it
+	// could not be observed reliably on the serving path.
+	ResponseID string
+	// UsageTag is the validated X-Usage-Tag of the inbound request.
+	UsageTag string
+	// AgentID and ParentAgentID are the validated Claude Code agent headers.
+	AgentID       string
+	ParentAgentID string
 	// Generate reports whether the client requested actual generation.
 	// nil or true means generation is enabled; only an explicit false disables generation.
 	// Use GenerateFlag to set the value and GenerateEnabled to read it with the default.
@@ -404,6 +412,12 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		} else if trID := internallogging.GetRequestID(ctx); trID != "" {
 			record.TraceID = trID
 		}
+	}
+	if record.UsageTag == "" && record.AgentID == "" && record.ParentAgentID == "" {
+		attribution := AttributionFromContext(ctx)
+		record.UsageTag = attribution.Tag
+		record.AgentID = attribution.AgentID
+		record.ParentAgentID = attribution.ParentAgentID
 	}
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())

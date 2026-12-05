@@ -1163,6 +1163,16 @@ observability:
     # Default: 60. Max: 3600.
     redis-usage-queue-retention-seconds: 60
 
+    # Durable ledger of requests sent with an X-Usage-Tag header, one row per metered
+    # upstream attempt, read with GET /v8/management/observability/usage/requests.
+    # Untagged requests are never stored. Rows live in one JSONL file per UTC day under
+    # dir (default: $WRITABLE_PATH/usage-ledger, else usage-ledger inside the auth
+    # directory); whole days older than retention-days are deleted.
+    request-ledger:
+      enabled: false
+      retention-days: 30
+      # dir: "/var/lib/cli-proxy-api/usage-ledger"
+
   # Enable pprof HTTP debug server (host:port). Keep it bound to localhost for safety.
   pprof:
     enable: false

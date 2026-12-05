@@ -348,6 +348,16 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
+// RequestLedgerConfig controls the durable ledger of requests tagged with X-Usage-Tag.
+type RequestLedgerConfig struct {
+	Enabled bool `yaml:"enabled" json:"enabled"`
+	// RetentionDays keeps whole UTC days of rows; values <= 0 mean 30.
+	RetentionDays int `yaml:"retention-days,omitempty" json:"retention-days,omitempty"`
+	// Dir overrides the storage directory. Empty means $WRITABLE_PATH/usage-ledger,
+	// or usage-ledger inside the auth directory.
+	Dir string `yaml:"dir,omitempty" json:"dir,omitempty"`
+}
+
 // RoutingConfig configures how credentials are selected for requests.
 // BurnDeadlineConfig enables empirical quota-burn deadlines and persistent weekly accounting.
 type BurnDeadlineConfig struct {

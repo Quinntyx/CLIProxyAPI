@@ -72,6 +72,9 @@ type Config struct {
 	// Default: 60. Max: 3600.
 	RedisUsageQueueRetentionSeconds int `yaml:"redis-usage-queue-retention-seconds" json:"redis-usage-queue-retention-seconds"`
 
+	// RequestLedger keeps a durable, queryable ledger of tagged usage records.
+	RequestLedger RequestLedgerConfig `yaml:"request-ledger,omitempty" json:"request-ledger,omitempty"`
+
 	// DisableCooling disables auth/model cooldown scheduling when true unless a credential or provider overrides it.
 	DisableCooling bool `yaml:"disable-cooling" json:"disable-cooling"`
 

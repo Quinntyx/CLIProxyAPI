@@ -62,6 +62,11 @@ type UsageReporter struct {
 	// model, so later frames skip parsing entirely.
 	responseModelFinal atomic.Bool
 
+	responseIDMu sync.Mutex
+	// responseID holds the first response id observed in client-visible output.
+	responseID    string
+	responseIDSet atomic.Bool
+
 	upstreamModelMu sync.RWMutex
 	// upstreamModel holds the canonical upstream model expected to be served when
 	// it differs from the requested model (e.g. local Kimi model mappings).
@@ -653,6 +658,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ServiceTier:         r.serviceTier,
 		ResponseServiceTier: strings.TrimSpace(detail.ResponseServiceTier),
 		ResponseModel:       responseModel,
+		ResponseID:          r.ResponseID(),
 		Generate:            usage.GenerateFlag(r.generate),
 		Stream:              r.stream,
 		RequestedAt:         r.requestedAt,

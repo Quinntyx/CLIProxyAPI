@@ -507,9 +507,11 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	}
 	out := make(chan cliproxyexecutor.StreamChunk, chanCapacity)
 	for _, chunk := range bufferedChunks {
+		reporter.ObserveClientResponseID(responseFormat, chunk)
 		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
 	}
 	for _, chunk := range initialChunks {
+		reporter.ObserveClientResponseID(responseFormat, chunk)
 		out <- cliproxyexecutor.StreamChunk{Payload: chunk}
 	}
 	if bootstrapTerminalErr != nil {
@@ -560,6 +562,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 		}()
 
 		send := func(chunk cliproxyexecutor.StreamChunk) bool {
+			reporter.ObserveClientResponseID(responseFormat, chunk.Payload)
 			if ctx == nil {
 				out <- chunk
 				return true

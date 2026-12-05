@@ -1,0 +1,61 @@
+{
+  "ledger_id": "0b6f6f0e-3c56-4d0c-9a53-3f2f8a1f5a11",
+  "server_time": "2026-12-05T11:20:32.004Z",
+  "oldest_seq": 1201,
+  "next_cursor": 48215,
+  "has_more": true,
+  "requests": [
+    {
+      "seq": 48214,
+      "request_id": "8a1e7c3b-2d4f-4b6a-9c0e-1f2a3b4c5d6e",
+      "tag": "t3:1:env-uuid:claudeAgent:claudeAgent:thread-uuid",
+      "started_at": "2026-12-05T11:20:10.002Z",
+      "finished_at": "2026-12-05T11:20:12.250Z",
+      "provider": "claude",
+      "model": "claude-haiku-5-5",
+      "response_model": "claude-haiku-5-5",
+      "response_id": "msg_01DEF",
+      "service_tier": null,
+      "response_service_tier": null,
+      "agent_id": "a1b2c3",
+      "parent_agent_id": null,
+      "failed": false,
+      "status_code": 200,
+      "tokens": {
+        "quality": "complete",
+        "input_uncached": 300,
+        "cache_read": 0,
+        "cache_write": 0,
+        "output": 40,
+        "reasoning": 0,
+        "unclassified": 0
+      }
+    },
+    {
+      "seq": 48215,
+      "request_id": "c3d4e5f6-a7b8-4c9d-8e0f-1a2b3c4d5e6f",
+      "tag": "t3:1:env-uuid:claudeAgent:claudeAgent:thread-uuid",
+      "started_at": "2026-12-05T11:20:12.900Z",
+      "finished_at": "2026-12-05T11:20:13.100Z",
+      "provider": "claude",
+      "model": "claude-opus-5-5",
+      "response_model": null,
+      "response_id": null,
+      "service_tier": null,
+      "response_service_tier": null,
+      "agent_id": null,
+      "parent_agent_id": null,
+      "failed": true,
+      "status_code": 529,
+      "tokens": {
+        "quality": "complete",
+        "input_uncached": 0,
+        "cache_read": 0,
+        "cache_write": 0,
+        "output": 0,
+        "reasoning": 0,
+        "unclassified": 0
+      }
+    }
+  ]
+}

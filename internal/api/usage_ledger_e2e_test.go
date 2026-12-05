@@ -1,0 +1,346 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+	"github.com/gorilla/websocket"
+	proxyconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	runtimeexecutor "github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageledger"
+	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+)
+
+const (
+	ledgerTestClaudeModel = "claude-ledger-e2e"
+	ledgerTestCodexModel  = "gpt-ledger-e2e"
+	ledgerTestTag         = "t3:1:env-uuid:claudeAgent:claudeAgent:thread%3Aid"
+	ledgerTestKey         = "ledger-management-key"
+)
+
+// ledgerUpstream is a fake Anthropic and Codex upstream that remembers every
+// request header it received.
+type ledgerUpstream struct {
+	mu      sync.Mutex
+	headers []http.Header
+}
+
+func (u *ledgerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	u.mu.Lock()
+	u.headers = append(u.headers, r.Header.Clone())
+	u.mu.Unlock()
+	body, _ := io.ReadAll(r.Body)
+	stream := strings.Contains(string(body), `"stream":true`)
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/messages") && stream:
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, event := range []string{
+			`{"type":"message_start","message":{"id":"msg_e2e_stream","type":"message","role":"assistant","model":"` + ledgerTestClaudeModel + `","content":[],"usage":{"input_tokens":11,"cache_read_input_tokens":5,"output_tokens":1}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}}`,
+			`{"type":"message_stop"}`,
+		} {
+			eventType := strings.SplitN(strings.TrimPrefix(event, `{"type":"`), `"`, 2)[0]
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", eventType, event)
+		}
+	case strings.HasSuffix(r.URL.Path, "/messages"):
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_e2e_json","type":"message","role":"assistant","model":"` + ledgerTestClaudeModel + `","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":7,"output_tokens":2}}`))
+	case strings.HasSuffix(r.URL.Path, "/responses"):
+		w.Header().Set("Content-Type", "text/event-stream")
+		created := `{"type":"response.created","response":{"id":"resp_e2e","object":"response","status":"in_progress","model":"` + ledgerTestCodexModel + `","output":[]}}`
+		completed := `{"type":"response.completed","response":{"id":"resp_e2e","object":"response","status":"completed","model":"` + ledgerTestCodexModel + `","output":[],"usage":{"input_tokens":4,"output_tokens":2,"total_tokens":6}}}`
+		_, _ = fmt.Fprintf(w, "event: response.created\ndata: %s\n\nevent: response.completed\ndata: %s\n\n", created, completed)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (u *ledgerUpstream) received() []http.Header {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return append([]http.Header(nil), u.headers...)
+}
+
+func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerUpstream) {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	upstream := &ledgerUpstream{}
+	upstreamServer := httptest.NewServer(upstream)
+	t.Cleanup(upstreamServer.Close)
+
+	tmp := t.TempDir()
+	cfg := &proxyconfig.Config{
+		SDKConfig:        sdkconfig.SDKConfig{APIKeys: []string{"client-key"}},
+		AuthDir:          filepath.Join(tmp, "auth"),
+		RemoteManagement: proxyconfig.RemoteManagement{SecretKey: ledgerTestKey},
+		RequestLedger:    proxyconfig.RequestLedgerConfig{Enabled: enabled, Dir: filepath.Join(tmp, "ledger")},
+	}
+	if err := os.MkdirAll(cfg.AuthDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	manager := auth.NewManager(nil, &auth.RoundRobinSelector{}, nil)
+	manager.SetRetryConfig(0, 0, 0)
+	manager.RegisterExecutor(runtimeexecutor.NewClaudeExecutor(cfg))
+	manager.RegisterExecutor(runtimeexecutor.NewCodexExecutor(cfg))
+	reg := registry.GetGlobalRegistry()
+	// Custom header rules copy client headers upstream; they would leak an unstripped tag.
+	forwardTag := func(attrs map[string]string) map[string]string {
+		attrs["header:X-Usage-Tag"] = "$X-Usage-Tag"
+		attrs["header:X-Echo-Tag"] = "$X-Usage-Tag"
+		return attrs
+	}
+	for _, a := range []*auth.Auth{
+		{ID: "ledger-claude", Provider: "claude", Status: auth.StatusActive, Attributes: forwardTag(map[string]string{"api_key": "upstream-claude-key", "base_url": upstreamServer.URL})},
+		{ID: "ledger-codex", Provider: "codex", Status: auth.StatusActive, Attributes: forwardTag(map[string]string{"api_key": "upstream-codex-key", "base_url": upstreamServer.URL})},
+	} {
+		if _, err := manager.Register(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		model := ledgerTestClaudeModel
+		if a.Provider == "codex" {
+			model = ledgerTestCodexModel
+		}
+		id := a.ID
+		reg.RegisterClient(id, a.Provider, []*registry.ModelInfo{{ID: model}})
+		t.Cleanup(func() { reg.UnregisterClient(id) })
+	}
+
+	server := NewServer(cfg, manager, sdkaccess.NewManager(), filepath.Join(tmp, "config.yaml"), WithLocalManagementPassword(ledgerTestKey))
+	t.Cleanup(func() { usageledger.Configure(nil) })
+	proxy := httptest.NewServer(server.engine)
+	t.Cleanup(proxy.Close)
+	return proxy, upstream
+}
+
+func postClaudeMessage(t *testing.T, proxy *httptest.Server, stream bool) {
+	t.Helper()
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel, stream)
+	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Usage-Tag", ledgerTestTag)
+	req.Header.Set("X-Claude-Code-Agent-Id", "agent-e2e")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	payload, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /v1/messages stream=%t: %d %s", stream, resp.StatusCode, payload)
+	}
+	want := "msg_e2e_json"
+	if stream {
+		want = "msg_e2e_stream"
+	}
+	if !strings.Contains(string(payload), want) {
+		t.Fatalf("client did not receive %s: %s", want, payload)
+	}
+}
+
+func runResponsesWebsocket(t *testing.T, proxy *httptest.Server) {
+	t.Helper()
+	headers := http.Header{}
+	headers.Set("Authorization", "Bearer client-key")
+	headers.Set("X-Usage-Tag", ledgerTestTag)
+	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(proxy.URL, "http")+"/v1/responses", headers)
+	if err != nil {
+		status := 0
+		if resp != nil {
+			status = resp.StatusCode
+		}
+		t.Fatalf("dial responses websocket: %v (status %d)", err, status)
+	}
+	defer func() { _ = conn.Close() }()
+	request := fmt.Sprintf(`{"type":"response.create","model":%q,"input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}]}`, ledgerTestCodexModel)
+	if err = conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.SetReadDeadline(time.Now().Add(10 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		_, frame, errRead := conn.ReadMessage()
+		if errRead != nil {
+			t.Fatalf("read websocket frame: %v", errRead)
+		}
+		if strings.Contains(string(frame), `"response.completed"`) {
+			return
+		}
+		if strings.Contains(string(frame), `"error"`) {
+			t.Fatalf("websocket error frame: %s", frame)
+		}
+	}
+}
+
+func getLedgerPage(t *testing.T, proxy *httptest.Server, query, key string) (int, []byte) {
+	t.Helper()
+	req, err := http.NewRequest(http.MethodGet, proxy.URL+"/v8/management/observability/usage/requests"+query, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, body
+}
+
+func waitForLedgerRows(t *testing.T, proxy *httptest.Server, want int) usageledger.Page {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		status, body := getLedgerPage(t, proxy, "", ledgerTestKey)
+		if status != http.StatusOK {
+			t.Fatalf("ledger read: %d %s", status, body)
+		}
+		var page usageledger.Page
+		if err := json.Unmarshal(body, &page); err != nil {
+			t.Fatalf("decode ledger page: %v: %s", err, body)
+		}
+		if len(page.Requests) >= want || time.Now().After(deadline) {
+			return page
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestUsageTagIsStrippedAndLedgerRecordsClientResponseIDs(t *testing.T) {
+	proxy, upstream := newLedgerTestServer(t, true)
+
+	postClaudeMessage(t, proxy, false)
+	postClaudeMessage(t, proxy, true)
+	runResponsesWebsocket(t, proxy)
+
+	received := upstream.received()
+	if len(received) != 3 {
+		t.Fatalf("upstream requests = %d, want 3", len(received))
+	}
+	for i, headers := range received {
+		for key, values := range headers {
+			if strings.EqualFold(key, "X-Usage-Tag") || strings.Contains(strings.Join(values, ","), ledgerTestTag) {
+				t.Errorf("upstream request %d received the usage tag in %s", i, key)
+			}
+		}
+	}
+
+	page := waitForLedgerRows(t, proxy, 3)
+	if len(page.Requests) != 3 {
+		t.Fatalf("ledger rows = %d, want 3: %+v", len(page.Requests), page.Requests)
+	}
+	responseIDs := map[string]bool{}
+	for i, row := range page.Requests {
+		if row.Seq != uint64(i+1) || row.Tag != ledgerTestTag || row.ResponseID == nil || row.Failed {
+			t.Fatalf("row %d = %+v", i, row)
+		}
+		responseIDs[*row.ResponseID] = true
+		if *row.Provider == "claude" && (row.AgentID == nil || *row.AgentID != "agent-e2e") {
+			t.Fatalf("claude row lost agent id: %+v", row)
+		}
+	}
+	for _, id := range []string{"msg_e2e_json", "msg_e2e_stream", "resp_e2e"} {
+		if !responseIDs[id] {
+			t.Fatalf("response ids = %v, missing %s", responseIDs, id)
+		}
+	}
+
+	// Reading is non-consuming and pages by seq.
+	status, body := getLedgerPage(t, proxy, "?after=1&limit=1&tag_prefix=t3:1:", ledgerTestKey)
+	var second usageledger.Page
+	if err := json.Unmarshal(body, &second); err != nil || status != http.StatusOK {
+		t.Fatalf("paged read: %d %s", status, body)
+	}
+	if len(second.Requests) != 1 || second.Requests[0].Seq != 2 || second.NextCursor != 2 || !second.HasMore || second.OldestSeq != 1 {
+		t.Fatalf("paged read = %s", body)
+	}
+}
+
+func TestUntaggedRequestsAreNotRecorded(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, true)
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel)
+	for _, tag := range []string{"", "has space"} {
+		req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer client-key")
+		if tag != "" {
+			req.Header.Set("X-Usage-Tag", tag)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("untagged request failed: %d", resp.StatusCode)
+		}
+	}
+	postClaudeMessage(t, proxy, false)
+	page := waitForLedgerRows(t, proxy, 1)
+	// The tagged request is the only row, so the invalid and missing tags were never stored.
+	if len(page.Requests) != 1 || *page.Requests[0].ResponseID != "msg_e2e_json" {
+		t.Fatalf("ledger rows = %+v", page.Requests)
+	}
+}
+
+func TestUsageRequestsEndpointErrors(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, true)
+	if status, _ := getLedgerPage(t, proxy, "", ""); status != http.StatusUnauthorized && status != http.StatusForbidden {
+		t.Fatalf("missing key: status %d", status)
+	}
+	if status, _ := getLedgerPage(t, proxy, "", "wrong-key"); status != http.StatusUnauthorized && status != http.StatusForbidden {
+		t.Fatalf("wrong key: status %d", status)
+	}
+	for _, query := range []string{
+		"?after=-1", "?after=abc", "?after=", "?after=1&after=2", "?after=18446744073709551616",
+		"?limit=0", "?limit=1001", "?limit=+5", "?limit=x", "?limit=1&limit=2",
+		"?tag_prefix=", "?tag_prefix=a%20b", "?tag_prefix=" + strings.Repeat("a", 513), "?tag_prefix=a&tag_prefix=b",
+	} {
+		status, body := getLedgerPage(t, proxy, query, ledgerTestKey)
+		if status != http.StatusBadRequest || string(body) != `{"error":"invalid_query"}` {
+			t.Errorf("%s: %d %s", query, status, body)
+		}
+	}
+	if status, body := getLedgerPage(t, proxy, "?after=0&limit=1000&tag_prefix=t3:1:&unknown=1", ledgerTestKey); status != http.StatusOK {
+		t.Fatalf("valid query: %d %s", status, body)
+	}
+}
+
+func TestUsageRequestsEndpointDisabled(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, false)
+	fixture, err := os.ReadFile(filepath.Join("..", "usageledger", "testdata", "contract_v1_disabled.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, body := getLedgerPage(t, proxy, "?after=0", ledgerTestKey)
+	if status != http.StatusServiceUnavailable || string(body) != string(fixture) {
+		t.Fatalf("disabled: %d %s", status, body)
+	}
+}

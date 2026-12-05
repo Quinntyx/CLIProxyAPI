@@ -527,6 +527,11 @@ func (h *BaseAPIHandler) GetContextWithCancel(handler interfaces.APIHandler, c *
 			ParentSessionID:  parentSessionID,
 		})
 	}
+	if requestCtx != nil {
+		if attribution := coreusage.AttributionFromContext(requestCtx); attribution != (coreusage.Attribution{}) {
+			newCtx = coreusage.WithAttribution(newCtx, attribution)
+		}
+	}
 	newCtx = logging.WithResponseStatusHolder(newCtx)
 	newCtx = logging.WithResponseHeadersHolder(newCtx)
 
