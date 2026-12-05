@@ -18,8 +18,7 @@ const (
 
 // GetUsageRequestsV8 pages through the request ledger without consuming it.
 func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
-	store, enabled := usageledger.Current()
-	if !enabled {
+	if !usageledger.Enabled() {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request_ledger_disabled"})
 		return
 	}
@@ -28,6 +27,7 @@ func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_query"})
 		return
 	}
+	store, _ := usageledger.Current()
 	if store == nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request_ledger_unavailable"})
 		return

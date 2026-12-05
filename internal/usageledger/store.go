@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -57,8 +58,10 @@ type Store struct {
 	lastCommit    int64
 	files         []*dayFile
 	active        *os.File
-	lock          *os.File
-	closed        bool
+	// unsynced reports appends not yet synced; reads sync them first.
+	unsynced bool
+	lock     *os.File
+	closed   bool
 }
 
 type ledgerMeta struct {
@@ -206,7 +209,7 @@ func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	}
 	if errWrite != nil {
 		if n > 0 {
-			s.discardTail(file, offset)
+			s.discardTail(file, offset, n)
 		}
 		return 0, fmt.Errorf("usage ledger: append to %s: %w", file.path, errWrite)
 	}
@@ -217,16 +220,17 @@ func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	}
 	file.addRow(row.Seq, committedMs, offset)
 	s.lastCommit = committedMs
+	s.unsynced = true
 	return row.Seq, nil
 }
 
 // discardTail removes a partial line so the next row starts on a line boundary.
 // When truncation fails the next row starts with a newline instead; the partial
 // line holds a consumed seq, so it can never collide with a later row.
-func (s *Store) discardTail(file *dayFile, offset int64) {
+func (s *Store) discardTail(file *dayFile, offset int64, written int) {
 	if errTruncate := s.active.Truncate(offset); errTruncate != nil {
 		log.WithError(errTruncate).Errorf("usage ledger: could not discard a partial row in %s", file.path)
-		file.size = offset
+		file.size = offset + int64(written)
 		file.torn = true
 		return
 	}
@@ -249,12 +253,18 @@ func (s *Store) reserveSeq() error {
 
 // Query returns rows with seq > after in ascending order, scanning at most limit
 // retained rows and keeping those whose tag starts with tagPrefix. Reading never
-// removes rows.
+// removes rows, and only rows already synced to disk are returned.
 func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return Page{}, errClosed
+	}
+	if s.unsynced && s.active != nil {
+		if errSync := s.active.Sync(); errSync != nil {
+			return Page{}, fmt.Errorf("usage ledger: sync before read: %w", errSync)
+		}
+		s.unsynced = false
 	}
 	now := s.now()
 	s.prune(now)
@@ -272,6 +282,9 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 		return page, nil
 	}
 	page.OldestSeq = oldest
+	if after == math.MaxUint64 {
+		return page, nil
+	}
 	start := max(after+1, oldest)
 	var newest uint64
 	for _, file := range s.files {
@@ -279,7 +292,7 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	}
 	scanned := 0
 	for _, file := range s.files {
-		if file.lastSeq < start {
+		if file.rows == 0 || file.lastSeq < start {
 			continue
 		}
 		done, errScan := file.scan(file.offsetForSeq(start), func(row storedRow) bool {
@@ -308,28 +321,31 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 }
 
 // oldestRetained returns the seq of the first row committed at or after cutoff,
-// or 0 when no row is retained. prune has already removed fully expired files.
+// or 0 when no row is retained. It does not rely on prune having succeeded.
 func (s *Store) oldestRetained(cutoff int64) (uint64, error) {
-	if len(s.files) == 0 {
-		return 0, nil
-	}
-	file := s.files[0]
-	var oldest uint64
-	_, errScan := file.scan(file.offsetForCommit(cutoff), func(row storedRow) bool {
-		if row.CommittedMs < cutoff {
-			return true
+	for _, file := range s.files {
+		if file.rows == 0 || file.lastCommit < cutoff {
+			continue
 		}
-		oldest = row.Seq
-		return false
-	})
-	return oldest, errScan
+		var oldest uint64
+		if _, errScan := file.scan(file.offsetForCommit(cutoff), func(row storedRow) bool {
+			if row.CommittedMs < cutoff {
+				return true
+			}
+			oldest = row.Seq
+			return false
+		}); errScan != nil || oldest != 0 {
+			return oldest, errScan
+		}
+	}
+	return 0, nil
 }
 
 // Close syncs and closes the active file and releases the directory lock.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lock == nil {
+	if s.closed {
 		return nil
 	}
 	s.closed = true
@@ -354,6 +370,7 @@ func (s *Store) closeActive() error {
 	}
 	file := s.active
 	s.active = nil
+	s.unsynced = false
 	errSync := file.Sync()
 	if errClose := file.Close(); errClose != nil {
 		return errClose
@@ -400,32 +417,29 @@ func (s *Store) lastFile() *dayFile {
 	return s.files[len(s.files)-1]
 }
 
-// prune deletes day files whose every row is past retention. An empty file is
-// the one being started and is kept.
+// prune deletes day files whose every row is past retention, and empty files
+// other than the one open for append. A file that cannot be deleted stays
+// indexed; reads skip it by its commit times.
 func (s *Store) prune(now time.Time) {
 	cutoff := s.cutoff(now)
-	expired := 0
-	for expired < len(s.files) && s.files[expired].rows > 0 && s.files[expired].lastCommit < cutoff {
-		expired++
-	}
-	if expired == 0 {
-		return
-	}
-	if expired == len(s.files) {
-		if errClose := s.closeActive(); errClose != nil {
-			log.WithError(errClose).Warn("usage ledger: close expired day file")
-		}
-	}
 	kept := s.files[:0]
 	for i, file := range s.files {
-		if i < expired {
-			errRemove := os.Remove(file.path)
-			if errRemove == nil || errors.Is(errRemove, os.ErrNotExist) {
-				continue
-			}
-			log.WithError(errRemove).Warnf("usage ledger: prune %s", file.path)
+		last := i == len(s.files)-1
+		expired := file.rows > 0 && file.lastCommit < cutoff
+		emptyIdle := file.rows == 0 && !(last && s.active != nil)
+		if !expired && !emptyIdle {
+			kept = append(kept, file)
+			continue
 		}
-		kept = append(kept, file)
+		if last {
+			if errClose := s.closeActive(); errClose != nil {
+				log.WithError(errClose).Warn("usage ledger: close expired day file")
+			}
+		}
+		if errRemove := os.Remove(file.path); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+			log.WithError(errRemove).Warnf("usage ledger: prune %s", file.path)
+			kept = append(kept, file)
+		}
 	}
 	s.files = kept
 }

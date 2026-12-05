@@ -11,6 +11,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/client/grokbuild"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -182,7 +183,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			var translatedLine []byte
+			var translatedLine, terminalUsage []byte
 			isHandshake := false
 			terminalSuccess := false
 
@@ -199,22 +200,26 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					closeBootstrapBody()
 					if errClearReplay := clearCodexReasoningReplayOnInvalidSignature(ctx, replayScope, streamErr.StatusCode(), terminalBody); errClearReplay != nil {
 						helps.RecordAPIResponseError(ctx, e.cfg, errClearReplay)
+						responseid.Discard(ctx)
 						reporter.PublishFailure(ctx, errClearReplay)
 						return nil, errClearReplay
 					}
 					helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+					overload := isCodexOverloadBootstrapFailure(terminalBody)
+					timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
+					timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
+					if overload && !timeoutReached {
+						// Transient capacity rejection smuggled into an HTTP 200 stream. Fail the
+						// attempt before the downstream headers are committed so the conductor can
+						// transparently retry on another credential, and report the status the
+						// upstream refused to put on the wire. The held frames never reach the client.
+						responseid.Discard(ctx)
+						reporter.PublishFailure(ctx, streamErr)
+						helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d buffered lines, failing over", bufferedFrames)
+						return nil, newCodexBootstrapOverloadErr(terminalBody)
+					}
 					reporter.PublishFailure(ctx, streamErr)
-					if isCodexOverloadBootstrapFailure(terminalBody) {
-						timeSinceStart := nowCodexBootstrap().Sub(bootstrapStart)
-						timeoutReached := bootstrapTimeout > 0 && timeSinceStart >= bootstrapTimeout
-						if !timeoutReached {
-							// Transient capacity rejection smuggled into an HTTP 200 stream. Fail the
-							// attempt before the downstream headers are committed so the conductor can
-							// transparently retry on another credential, and report the status the
-							// upstream refused to put on the wire.
-							helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d buffered lines, failing over", bufferedFrames)
-							return nil, newCodexBootstrapOverloadErr(terminalBody)
-						}
+					if overload {
 						helps.LogWithRequestID(ctx).Debugf("codex executor: bootstrap overload rejection after %d lines / %v, time budget exhausted; delivering in-stream", bufferedFrames, timeSinceStart)
 					}
 					bootstrapTerminalErr = streamErr
@@ -245,12 +250,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				case "response.completed", "response.incomplete", "response.done":
 					terminalSuccess = true
 					data = normalizeCodexWebsocketCompletion(data)
-					if detail, ok := helps.ParseCodexUsage(data); ok {
-						reporter.Publish(ctx, detail)
-					} else {
-						reporter.EnsurePublished(ctx)
-					}
-					publishCodexImageToolUsage(ctx, reporter, body, data)
+					terminalUsage = bytes.Clone(data)
 					if !preserveNativeOutput {
 						data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
 					}
@@ -269,6 +269,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			// Usage is published after the terminal frame is translated, so a response id
+			// that first appears in it is already captured.
+			if terminalUsage != nil {
+				if detail, ok := helps.ParseCodexUsage(terminalUsage); ok {
+					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
+				}
+				publishCodexImageToolUsage(ctx, reporter, body, terminalUsage)
+			}
 			if isHandshake && !terminalSuccess {
 				frameBytes := len(line)
 				for i := range chunks {
@@ -308,6 +318,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 					return nil, ctx.Err()
 				}
 				helps.RecordAPIResponseError(ctx, e.cfg, errScan)
+				responseid.Discard(ctx)
 				reporter.PublishFailure(ctx, errScan)
 				return nil, errScan
 			}
@@ -324,6 +335,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 			streamErr := newCodexIncompleteStreamError()
 			helps.RecordAPIResponseError(ctx, e.cfg, streamErr)
+			responseid.Discard(ctx)
 			reporter.PublishFailure(ctx, streamErr)
 			return nil, streamErr
 		}
@@ -374,7 +386,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			helps.AppendAPIResponseChunk(ctx, e.cfg, line)
-			var translatedLine []byte
+			var translatedLine, terminalUsage []byte
 			terminalSuccess := false
 
 			if transformed, ok := grokbuild.TransformKeepaliveSSELine(line, isGrokClient); ok {
@@ -422,12 +434,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 				case "response.completed", "response.incomplete", "response.done":
 					terminalSuccess = true
 					data = normalizeCodexWebsocketCompletion(data)
-					if detail, ok := helps.ParseCodexUsage(data); ok {
-						reporter.Publish(ctx, detail)
-					} else {
-						reporter.EnsurePublished(ctx)
-					}
-					publishCodexImageToolUsage(ctx, reporter, body, data)
+					terminalUsage = bytes.Clone(data)
 					if !preserveNativeOutput {
 						data = patchCodexCompletedOutput(data, outputItemsByIndex, outputItemsFallback)
 					}
@@ -441,6 +448,16 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 			}
 
 			chunks := helps.TranslateStreamWithClaudeInputTokens(ctx, to, responseFormat, req.Model, originalPayload, body, translatedLine, &param, claudeInputTokens)
+			// Usage is published after the terminal frame is translated, so a response id
+			// that first appears in it is already captured.
+			if terminalUsage != nil {
+				if detail, ok := helps.ParseCodexUsage(terminalUsage); ok {
+					reporter.Publish(ctx, detail)
+				} else {
+					reporter.EnsurePublished(ctx)
+				}
+				publishCodexImageToolUsage(ctx, reporter, body, terminalUsage)
+			}
 			for i := range chunks {
 				select {
 				case out <- cliproxyexecutor.StreamChunk{Payload: chunks[i]}:

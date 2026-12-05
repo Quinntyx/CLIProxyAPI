@@ -55,6 +55,17 @@ func Observe(ctx context.Context, format string, payloads ...[]byte) {
 	}
 }
 
+// Discard forgets the id captured so far, for output the executor buffered and
+// then dropped without sending it to the client.
+func Discard(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if h, _ := ctx.Value(contextKey{}).(*holder); h != nil {
+		h.id.Store(nil)
+	}
+}
+
 // FromContext returns the response id captured for the current attempt.
 func FromContext(ctx context.Context) string {
 	if ctx == nil {

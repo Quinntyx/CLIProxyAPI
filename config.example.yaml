@@ -1166,7 +1166,9 @@ observability:
     # Durable ledger of requests sent with an X-Usage-Tag header, one row per metered
     # upstream attempt, read with GET /v8/management/observability/usage/requests.
     # Untagged requests are never stored. Rows are kept for retention-days after they
-    # are written, in $WRITABLE_PATH/usage-ledger, else usage-ledger inside oauth.auth-dir.
+    # are written, in $WRITABLE_PATH/usage-ledger, else the user state directory
+    # (~/.local/state/cli-proxy-api/usage-ledger on Linux). One process per directory;
+    # set WRITABLE_PATH for containers or for several instances under one user.
     request-ledger:
       enabled: false
       retention-days: 30

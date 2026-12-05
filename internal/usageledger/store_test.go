@@ -1,6 +1,7 @@
 package usageledger
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -406,5 +407,44 @@ func TestCorruptMetadataIsNotOverwritten(t *testing.T) {
 	}
 	if raw, _ := os.ReadFile(path); string(raw) != "not json" {
 		t.Fatalf("metadata rewritten: %q", raw)
+	}
+}
+
+// An empty day file, left by a first write that failed or was torn, must not hide
+// later rows or stop retention.
+func TestEmptyHeadFileDoesNotHideLaterRows(t *testing.T) {
+	dir := t.TempDir()
+	clock := newTestClock()
+	empty := filepath.Join(dir, "requests-2026-11-30.jsonl")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := openTestStore(t, dir, 30, clock)
+	for i := 0; i < 3; i++ {
+		appendTagged(t, store, "t")
+	}
+	page, seqs := querySeqs(t, store, 0, 10, "")
+	if len(seqs) != 3 || page.OldestSeq != seqs[0] {
+		t.Fatalf("seqs = %v oldest = %d", seqs, page.OldestSeq)
+	}
+	if _, err := os.Stat(empty); !os.IsNotExist(err) {
+		t.Fatalf("idle empty day file kept: %v", err)
+	}
+
+	clock.now = clock.now.AddDate(0, 0, 40)
+	if page, seqs = querySeqs(t, store, 0, 10, ""); len(seqs) != 0 || page.OldestSeq != 0 {
+		t.Fatalf("expired rows served: %v oldest %d", seqs, page.OldestSeq)
+	}
+	if _, err := os.Stat(filepath.Join(dir, "requests-2026-12-05.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("expired day file kept: %v", err)
+	}
+}
+
+func TestQueryAfterMaxCursorReturnsNothing(t *testing.T) {
+	store := openTestStore(t, t.TempDir(), 30, newTestClock())
+	appendTagged(t, store, "t")
+	page, seqs := querySeqs(t, store, math.MaxUint64, 10, "")
+	if len(seqs) != 0 || page.NextCursor != math.MaxUint64 || page.HasMore || page.OldestSeq != 1 {
+		t.Fatalf("page = %+v", page)
 	}
 }

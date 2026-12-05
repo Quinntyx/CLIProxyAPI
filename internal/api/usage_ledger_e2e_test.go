@@ -86,8 +86,9 @@ func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerU
 	upstreamServer := httptest.NewServer(upstream)
 	t.Cleanup(upstreamServer.Close)
 
-	t.Setenv("WRITABLE_PATH", "")
 	tmp := t.TempDir()
+	t.Setenv("WRITABLE_PATH", "")
+	t.Setenv("XDG_STATE_HOME", filepath.Join(tmp, "state"))
 	cfg := &proxyconfig.Config{
 		SDKConfig:        sdkconfig.SDKConfig{APIKeys: []string{"client-key"}},
 		AuthDir:          filepath.Join(tmp, "auth"),
@@ -392,4 +393,74 @@ func TestLedgerRecordsTranslatedResponseIDs(t *testing.T) {
 			t.Fatalf("row response id %v not among the ids the client received %v", row.ResponseID, clientIDs)
 		}
 	}
+}
+
+// A successful Anthropic /v1/messages passthrough row must carry the message id the
+// client received, so it can be linked to the turn that received it.
+func TestClaudeMessagesPassthroughRecordsDeliveredMessageID(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			proxy, _ := newLedgerTestServer(t, true)
+			body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":%t,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel, stream)
+			req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(body))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Authorization", "Bearer client-key")
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Usage-Tag", ledgerTestTag)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("POST /v1/messages: %d %s", resp.StatusCode, payload)
+			}
+			delivered := deliveredClaudeMessageID(t, payload, stream)
+
+			page := waitForLedgerRows(t, proxy, 1)
+			if len(page.Requests) != 1 {
+				t.Fatalf("ledger rows = %d, want 1", len(page.Requests))
+			}
+			row := page.Requests[0]
+			if row.Failed || row.ResponseID == nil || *row.ResponseID != delivered {
+				t.Fatalf("row failed=%t response_id=%v, want %q", row.Failed, row.ResponseID, delivered)
+			}
+		})
+	}
+}
+
+// deliveredClaudeMessageID reads message.id from the client's message_start event
+// or the id of its JSON body.
+func deliveredClaudeMessageID(t *testing.T, payload []byte, stream bool) string {
+	t.Helper()
+	if !stream {
+		var message struct {
+			ID   string `json:"id"`
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(payload, &message); err != nil || message.Type != "message" || message.ID == "" {
+			t.Fatalf("client body is not a message: %s", payload)
+		}
+		return message.ID
+	}
+	for _, line := range strings.Split(string(payload), "\n") {
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+		if !ok {
+			continue
+		}
+		var event struct {
+			Type    string `json:"type"`
+			Message struct {
+				ID string `json:"id"`
+			} `json:"message"`
+		}
+		if json.Unmarshal([]byte(strings.TrimSpace(data)), &event) == nil && event.Type == "message_start" && event.Message.ID != "" {
+			return event.Message.ID
+		}
+	}
+	t.Fatalf("client stream has no message_start id: %s", payload)
+	return ""
 }

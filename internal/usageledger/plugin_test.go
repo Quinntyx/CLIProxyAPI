@@ -12,15 +12,16 @@ import (
 func TestPluginRecordsOnlyTaggedRequestsWhileEnabled(t *testing.T) {
 	t.Cleanup(func() { Configure(nil) })
 	t.Setenv("WRITABLE_PATH", "")
-	authDir := t.TempDir()
-	cfg := &config.Config{AuthDir: authDir, RequestLedger: config.RequestLedgerConfig{Enabled: true}}
+	stateHome := t.TempDir()
+	t.Setenv("XDG_STATE_HOME", stateHome)
+	cfg := &config.Config{AuthDir: t.TempDir(), RequestLedger: config.RequestLedgerConfig{Enabled: true}}
 	Configure(cfg)
-	store, enabled := Current()
-	if store == nil || !enabled {
-		t.Fatalf("Current() = %v, %v after enabling", store, enabled)
+	store, dir := Current()
+	if store == nil || !Enabled() {
+		t.Fatalf("Current() = %v, enabled %v after enabling", store, Enabled())
 	}
-	if want := filepath.Join(authDir, "usage-ledger"); store.dir != want {
-		t.Fatalf("ledger dir = %s, want %s", store.dir, want)
+	if want := filepath.Join(stateHome, "cli-proxy-api", "usage-ledger"); dir != want {
+		t.Fatalf("ledger dir = %s, want %s", dir, want)
 	}
 
 	plugin := ledgerPlugin{}
@@ -42,8 +43,17 @@ func TestPluginRecordsOnlyTaggedRequestsWhileEnabled(t *testing.T) {
 	}
 
 	Configure(&config.Config{})
-	if store, enabled = Current(); store != nil || enabled {
-		t.Fatalf("Current() = %v, %v after disabling", store, enabled)
+	if store, _ = Current(); store != nil || Enabled() {
+		t.Fatalf("Current() = %v, enabled %v after disabling", store, Enabled())
 	}
 	plugin.HandleUsage(context.Background(), coreusage.Record{UsageTag: "t3:1:x"})
+}
+
+func TestLedgerDirFollowsWritablePath(t *testing.T) {
+	base := t.TempDir()
+	t.Setenv("WRITABLE_PATH", base)
+	dir, err := resolveDir()
+	if err != nil || dir != filepath.Join(base, "usage-ledger") {
+		t.Fatalf("resolveDir() = %q, %v", dir, err)
+	}
 }
