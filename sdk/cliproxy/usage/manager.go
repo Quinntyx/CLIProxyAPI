@@ -56,7 +56,8 @@ type Record struct {
 	ResponseModel string
 	// ResponseID is the response id as delivered to the client, empty when it
 	// could not be observed reliably on the serving path. When unset, Publish fills
-	// it once the record's attempt ends; until then the record is held.
+	// it once the record's attempt ends and holds the record until then, except
+	// for attempts carrying several responses, whose records set it themselves.
 	ResponseID string
 	// UsageTag is the validated X-Usage-Tag of the inbound request.
 	UsageTag string
@@ -426,9 +427,10 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		return
 	}
 	// A record published while its attempt is still delivering output is held
-	// until the attempt ends, so every plugin sees the id the client received.
-	responseid.AfterFinal(ctx, func(id string) {
-		record.ResponseID = id
+	// until the attempt ends, so every plugin sees the id the client received. An
+	// attempt that carries several responses sets ids itself and is never held.
+	responseid.AfterFinal(ctx, func(final responseid.Final) {
+		record.ResponseID = final.ID
 		m.enqueue(ctx, record)
 	})
 }

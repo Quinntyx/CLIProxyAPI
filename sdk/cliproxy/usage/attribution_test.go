@@ -93,10 +93,16 @@ func TestPublishHoldsRecordsUntilTheAttemptEnds(t *testing.T) {
 
 	attempt := responseid.WithCapture(context.Background())
 	manager.Publish(attempt, Record{Model: "held"})
+	// A record without a capture is queued at once; arriving first shows the held
+	// record was not queued before it.
+	manager.Publish(context.Background(), Record{Model: "sentinel"})
 	select {
 	case got := <-captured:
-		t.Fatalf("record delivered before its attempt ended: %+v", got)
-	case <-time.After(50 * time.Millisecond):
+		if got.Model != "sentinel" {
+			t.Fatalf("record delivered before its attempt ended: %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("sentinel not delivered")
 	}
 	responseid.Deliver(attempt, "claude", []byte(`{"id":"msg_held","type":"message"}`))
 	responseid.Finish(attempt)
@@ -107,5 +113,26 @@ func TestPublishHoldsRecordsUntilTheAttemptEnds(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("held record not delivered")
+	}
+}
+
+func TestPublishDoesNotHoldIgnoredAttempts(t *testing.T) {
+	manager := NewManager(1)
+	captured := make(capturePlugin, 2)
+	manager.Register(captured)
+	t.Cleanup(manager.Stop)
+
+	// A websocket attempt stays open for the whole socket; its records set ids
+	// themselves, including none for a rejection that names no response.
+	attempt := responseid.WithCapture(context.Background())
+	responseid.Ignore(attempt)
+	manager.Publish(attempt, Record{Model: "rejected"})
+	select {
+	case got := <-captured:
+		if got.Model != "rejected" || got.ResponseID != "" {
+			t.Fatalf("record = %+v", got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("record of an open ignored attempt was held")
 	}
 }

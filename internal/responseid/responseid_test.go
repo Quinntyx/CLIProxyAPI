@@ -2,6 +2,7 @@ package responseid
 
 import (
 	"context"
+	"strings"
 	"testing"
 )
 
@@ -93,13 +94,13 @@ func TestFirstDeliveredIDWins(t *testing.T) {
 
 func TestAfterFinalWaitsForTheAttemptToEnd(t *testing.T) {
 	got := make(chan string, 1)
-	AfterFinal(context.Background(), func(id string) { got <- id })
+	AfterFinal(context.Background(), func(f Final) { got <- f.ID })
 	if id := <-got; id != "" {
 		t.Fatalf("without capture: %q", id)
 	}
 
 	ctx := WithCapture(context.Background())
-	AfterFinal(ctx, func(id string) { got <- id })
+	AfterFinal(ctx, func(f Final) { got <- f.ID })
 	Deliver(ctx, "openai-response", []byte(`{"type":"response.created","response":{"id":"resp_1","object":"response"}}`))
 	select {
 	case id := <-got:
@@ -112,7 +113,7 @@ func TestAfterFinalWaitsForTheAttemptToEnd(t *testing.T) {
 	}
 	// After the end, waiters run at once and later output is ignored.
 	Deliver(ctx, "openai-response", []byte(`{"id":"resp_late","object":"response"}`))
-	AfterFinal(ctx, func(id string) { got <- id })
+	AfterFinal(ctx, func(f Final) { got <- f.ID })
 	if id := <-got; id != "resp_1" {
 		t.Fatalf("late waiter id = %q", id)
 	}
@@ -121,7 +122,7 @@ func TestAfterFinalWaitsForTheAttemptToEnd(t *testing.T) {
 func TestNextAttemptEndsThePreviousOne(t *testing.T) {
 	first := WithCapture(context.Background())
 	got := make(chan string, 1)
-	AfterFinal(first, func(id string) { got <- id })
+	AfterFinal(first, func(f Final) { got <- f.ID })
 	second := WithCapture(first)
 	if id := <-got; id != "" {
 		t.Fatalf("abandoned attempt id = %q, want none", id)
@@ -131,14 +132,26 @@ func TestNextAttemptEndsThePreviousOne(t *testing.T) {
 	}
 }
 
-func TestCancelledContextEndsTheAttempt(t *testing.T) {
+func TestCancelledContextEndsTheAttemptAsAborted(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	ctx := WithCapture(parent)
-	got := make(chan string, 1)
-	AfterFinal(ctx, func(id string) { got <- id })
+	Deliver(ctx, "claude", []byte(`{"type":"message_start","message":{"id":"msg_gone"}}`))
+	got := make(chan Final, 1)
+	AfterFinal(ctx, func(f Final) { got <- f })
 	cancel()
-	if id := <-got; id != "" {
-		t.Fatalf("id = %q", id)
+	final := <-got
+	if final.ID != "msg_gone" || !final.Aborted || final.EndedAt.IsZero() {
+		t.Fatalf("final = %+v, want aborted msg_gone with an end time", final)
+	}
+
+	// Cancellation after the attempt ended changes nothing.
+	parent, cancel = context.WithCancel(context.Background())
+	ctx = WithCapture(parent)
+	Finish(ctx)
+	cancel()
+	AfterFinal(ctx, func(f Final) { got <- f })
+	if final = <-got; final.Aborted {
+		t.Fatalf("attempt that ended before cancellation reported aborted: %+v", final)
 	}
 }
 
@@ -174,8 +187,8 @@ func TestAttemptGroupEndsAllButHandedOffCaptures(t *testing.T) {
 	streamed := WithCapture(context.WithoutCancel(ctx))
 	Handoff(streamed)
 	results := make(chan string, 2)
-	AfterFinal(failed, func(id string) { results <- "failed:" + id })
-	AfterFinal(streamed, func(id string) { results <- "streamed:" + id })
+	AfterFinal(failed, func(f Final) { results <- "failed:" + f.ID })
+	AfterFinal(streamed, func(f Final) { results <- "streamed:" + f.ID })
 	end()
 	if got := <-results; got != "failed:" {
 		t.Fatalf("first release = %q", got)
@@ -191,13 +204,94 @@ func TestAttemptGroupEndsAllButHandedOffCaptures(t *testing.T) {
 	}
 }
 
+func TestProxyCancellationIsNotAnAbort(t *testing.T) {
+	client, cancelClient := context.WithCancel(context.Background())
+	defer cancelClient()
+	ctx, end := WithAttempts(client)
+	defer end()
+	// The proxy releases an attempt by cancelling its own context.
+	attemptParent, release := context.WithCancel(ctx)
+	attempt := WithCapture(attemptParent)
+	got := make(chan Final, 1)
+	AfterFinal(attempt, func(f Final) { got <- f })
+	release()
+	if final := <-got; final.Aborted {
+		t.Fatal("proxy-side cancellation reported as a client abort")
+	}
+
+	attemptParent, release = context.WithCancel(ctx)
+	defer release()
+	attempt = WithCapture(attemptParent)
+	AfterFinal(attempt, func(f Final) { got <- f })
+	cancelClient()
+	if final := <-got; !final.Aborted {
+		t.Fatal("client cancellation not reported as an abort")
+	}
+}
+
 func TestAbort(t *testing.T) {
 	ctx := WithCapture(context.Background())
-	if Aborted(ctx) {
-		t.Fatal("fresh capture reports aborted")
-	}
 	Abort(ctx)
-	if !Aborted(ctx) || Aborted(context.Background()) {
-		t.Fatal("abort not recorded per attempt")
+	Finish(ctx)
+	got := make(chan Final, 1)
+	AfterFinal(ctx, func(f Final) { got <- f })
+	if final := <-got; !final.Aborted {
+		t.Fatal("abort not recorded")
+	}
+}
+
+func TestIgnoredCaptureNeverHolds(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	ctx := WithCapture(parent)
+	Ignore(ctx)
+	got := make(chan Final, 1)
+	// The attempt is still open, yet an ignored capture answers at once.
+	AfterFinal(ctx, func(f Final) { got <- f })
+	select {
+	case final := <-got:
+		if final != (Final{}) {
+			t.Fatalf("ignored capture final = %+v", final)
+		}
+	default:
+		t.Fatal("ignored capture held its waiter")
+	}
+	// Closing the socket does not mark its earlier responses aborted.
+	Abort(ctx)
+	cancel()
+	AfterFinal(ctx, func(f Final) { got <- f })
+	if final := <-got; final.Aborted {
+		t.Fatal("ignored capture reported aborted")
+	}
+}
+
+func TestWithoutClientIDRecordsNoID(t *testing.T) {
+	ctx := WithCapture(WithoutClientID(context.Background()))
+	Deliver(ctx, "openai-response", []byte(`{"id":"resp_hidden","object":"response"}`))
+	got := make(chan Final, 1)
+	AfterFinal(ctx, func(f Final) { got <- f })
+	if final := <-got; final.ID != "" {
+		t.Fatalf("suppressed call recorded %q", final.ID)
+	}
+}
+
+func TestLongAndObjectlessIDs(t *testing.T) {
+	long := "msg_" + strings.Repeat("a", 1000)
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "claude", []byte(`{"type":"message","id":"`+long+`"}`))
+	if got := Current(ctx); got != long {
+		t.Fatalf("long id dropped: %d bytes", len(got))
+	}
+	ctx = WithCapture(context.Background())
+	Deliver(ctx, "openai", []byte(`{"id":"chatcmpl-noobj","choices":[]}`))
+	if got := Current(ctx); got != "chatcmpl-noobj" {
+		t.Fatalf("chat id without object = %q", got)
+	}
+	ctx = WithCapture(context.Background())
+	Deliver(ctx, "openai", []byte(`{"id":"not-a-completion"}`))
+	if got := Current(ctx); got != "" {
+		t.Fatalf("id from a non-completion body = %q", got)
+	}
+	if Clean("a b") != "" || Clean(strings.Repeat("x", maxIDLength+1)) != "" || Clean("msg_1") != "msg_1" {
+		t.Fatal("Clean")
 	}
 }

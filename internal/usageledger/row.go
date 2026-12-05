@@ -54,15 +54,19 @@ type Page struct {
 }
 
 // rowFromRecord converts a usage record into an unsequenced row; now stands in
-// for a missing start time.
-func rowFromRecord(record coreusage.Record, now time.Time) Row {
+// for a missing start time. endedAt is when the attempt ended; when it is unknown
+// the record's latency, measured when usage was reported, is used instead.
+func rowFromRecord(record coreusage.Record, now, endedAt time.Time) Row {
 	startedAt := record.RequestedAt
 	if startedAt.IsZero() {
 		startedAt = now
 	}
-	latency := record.Latency
-	if latency < 0 {
-		latency = 0
+	finishedAt := endedAt
+	if finishedAt.IsZero() {
+		finishedAt = startedAt.Add(max(record.Latency, 0))
+	}
+	if finishedAt.Before(startedAt) {
+		finishedAt = startedAt
 	}
 	detail := coreusage.EnsureTokenBreakdownForProvider(record.Detail, record.Provider, record.ExecutorType)
 	breakdown := detail.TokenBreakdown
@@ -74,7 +78,7 @@ func rowFromRecord(record coreusage.Record, now time.Time) Row {
 		RequestID:           optional(record.RequestID),
 		Tag:                 record.UsageTag,
 		StartedAt:           formatTime(startedAt),
-		FinishedAt:          formatTime(startedAt.Add(latency)),
+		FinishedAt:          formatTime(finishedAt),
 		Provider:            optional(record.Provider),
 		Model:               optional(record.Model),
 		ResponseModel:       optional(record.ResponseModel),

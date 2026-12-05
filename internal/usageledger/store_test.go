@@ -157,41 +157,12 @@ func TestSeqContinuesAcrossReopen(t *testing.T) {
 		t.Fatalf("ledger id changed across reopen: %s -> %s", ledgerID, reopened.LedgerID())
 	}
 	next := appendTagged(t, reopened, "t")
-	if next <= 3 {
-		t.Fatalf("seq after reopen = %d, want > 3", next)
+	if next != 4 {
+		t.Fatalf("seq after reopen = %d, want 4", next)
 	}
 	page, seqs := querySeqs(t, reopened, 0, 10, "")
 	if !equalSeqs(seqs, []uint64{1, 2, 3, next}) || page.OldestSeq != 1 {
 		t.Fatalf("seqs = %v oldest = %d", seqs, page.OldestSeq)
-	}
-}
-
-// Rows a reader saw can vanish when a power loss drops unsynced file data; their
-// seq values must never be handed out again.
-func TestSeqIsNotReusedAfterLostRows(t *testing.T) {
-	dir := t.TempDir()
-	clock := newTestClock()
-	store, err := Open(dir, 30, clock.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	appendTagged(t, store, "t")
-	path := filepath.Join(dir, "requests-2026-12-05.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	seen := appendTagged(t, store, "t")
-	if errClose := store.Close(); errClose != nil {
-		t.Fatal(errClose)
-	}
-	if err = os.Truncate(path, info.Size()); err != nil {
-		t.Fatal(err)
-	}
-
-	reopened := openTestStore(t, dir, 30, clock)
-	if next := appendTagged(t, reopened, "t"); next <= seen {
-		t.Fatalf("seq %d reused after losing row %d", next, seen)
 	}
 }
 
@@ -214,8 +185,17 @@ func TestSeqContinuesAfterEveryFileIsPruned(t *testing.T) {
 	if len(seqs) != 0 || page.OldestSeq != 0 {
 		t.Fatalf("expired rows still served: %v oldest=%d", seqs, page.OldestSeq)
 	}
-	if seq := appendTagged(t, reopened, "t"); seq <= 2 {
-		t.Fatalf("seq after full prune = %d, want > 2", seq)
+	if seq := appendTagged(t, reopened, "t"); seq != 3 {
+		t.Fatalf("seq after full prune = %d, want 3", seq)
+	}
+	if errClose := reopened.Close(); errClose != nil {
+		t.Fatal(errClose)
+	}
+	// The pruned high-water mark also survives a reopen with nothing left to scan.
+	clock.now = clock.now.AddDate(0, 0, 5)
+	again := openTestStore(t, dir, 1, clock)
+	if seq := appendTagged(t, again, "t"); seq != 4 {
+		t.Fatalf("seq after second full prune = %d, want 4", seq)
 	}
 }
 
@@ -374,8 +354,9 @@ func TestTornTailIsTruncatedOnOpen(t *testing.T) {
 			if string(after) != string(before) {
 				t.Fatalf("torn tail kept: %q", after[len(before):])
 			}
+			// The torn row was never synced, so no read returned it and its seq is free.
 			next := appendTagged(t, reopened, "t")
-			if _, seqs := querySeqs(t, reopened, 0, 10, ""); !equalSeqs(seqs, []uint64{1, next}) || next <= 2 {
+			if _, seqs := querySeqs(t, reopened, 0, 10, ""); !equalSeqs(seqs, []uint64{1, 2}) || next != 2 {
 				t.Fatalf("seqs = %v", seqs)
 			}
 		})

@@ -27,11 +27,17 @@ import (
 
 func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
-	// Only tagged requests feed the request ledger, which is what needs the id.
-	if coreusage.AttributionFromContext(ctx).Tag != "" {
-		ctx = responseid.WithCapture(ctx)
-	}
+	ctx = withResponseCapture(ctx)
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
+}
+
+// withResponseCapture starts capturing the client-visible response id of one
+// attempt. Only tagged requests feed the request ledger, which is what needs it.
+func withResponseCapture(ctx context.Context) context.Context {
+	if coreusage.AttributionFromContext(ctx).Tag != "" {
+		return responseid.WithCapture(ctx)
+	}
+	return ctx
 }
 
 // deliverResponse records the non-stream body returned to the client as the

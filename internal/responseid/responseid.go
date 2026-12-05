@@ -8,6 +8,7 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tidwall/gjson"
 )
@@ -21,8 +22,9 @@ const (
 )
 
 const (
-	// maxIDLength bounds an upstream-controlled id before it reaches usage records.
-	maxIDLength = 256
+	// maxIDLength only guards usage records against a runaway upstream value; real
+	// response ids are far shorter.
+	maxIDLength = 4096
 	// maxPending bounds the bytes held while an event is split across chunks.
 	maxPending = 1 << 20
 )
@@ -31,10 +33,24 @@ type contextKey struct{}
 
 type groupKey struct{}
 
+type suppressKey struct{}
+
+// Final is the outcome of one attempt as the client saw it.
+type Final struct {
+	// ID is the response id delivered to the client, or "" when none was observed.
+	ID string
+	// Aborted reports that the client stopped receiving before the attempt ended.
+	Aborted bool
+	// EndedAt is when the attempt ended; zero when there was no capture.
+	EndedAt time.Time
+}
+
 // group collects the captures started during one conductor call.
 type group struct {
 	mu       sync.Mutex
 	captures []*capture
+	// client is the context of the client's request.
+	client context.Context
 }
 
 // capture holds one attempt's state. The id is searched until found; the capture
@@ -50,35 +66,55 @@ type capture struct {
 	aborted  bool
 	// handedOff marks a capture whose stream outlives the call that started it.
 	handedOff bool
-	waiters   []func(string)
+	// client is the context of the client's request; an attempt cut short while
+	// it is done was aborted, otherwise the proxy itself ended the attempt.
+	client  context.Context
+	endedAt time.Time
+	waiters []func(Final)
+}
+
+// WithoutClientID marks a call whose output the handler reshapes into a response
+// that carries no id of its own, such as an image result built from a Responses
+// stream; its attempts then record no id.
+func WithoutClientID(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, suppressKey{}, true)
 }
 
 // WithCapture starts capturing one upstream attempt. A capture already in ctx
 // belongs to the previous attempt, which has ended, so it is finished first. The
-// capture also finishes when ctx is done, so waiters are always released.
+// capture also finishes when ctx is done, so waiters are always released; it is
+// then aborted when the client's request has ended too.
 func WithCapture(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	Finish(ctx)
-	c := &capture{}
+	if suppressed, _ := ctx.Value(suppressKey{}).(bool); suppressed {
+		return context.WithValue(ctx, contextKey{}, (*capture)(nil))
+	}
+	c := &capture{client: ctx}
 	if g, _ := ctx.Value(groupKey{}).(*group); g != nil {
+		c.client = g.client
 		g.mu.Lock()
 		g.captures = append(g.captures, c)
 		g.mu.Unlock()
 	}
 	ctx = context.WithValue(ctx, contextKey{}, c)
-	context.AfterFunc(ctx, c.finish)
+	context.AfterFunc(ctx, c.cancel)
 	return ctx
 }
 
-// WithAttempts scopes the captures started under ctx to one call; the returned
-// function ends each of them except a capture handed off to a stream.
+// WithAttempts scopes the captures started under ctx, the client's request
+// context, to one call; the returned function ends each of them except a capture
+// handed off to a stream.
 func WithAttempts(ctx context.Context) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	g := &group{}
+	g := &group{client: ctx}
 	return context.WithValue(ctx, groupKey{}, g), func() {
 		g.mu.Lock()
 		captures := g.captures
@@ -127,19 +163,8 @@ func Abort(ctx context.Context) {
 	}
 }
 
-// Aborted reports whether Abort was called for the attempt.
-func Aborted(ctx context.Context) bool {
-	c := from(ctx)
-	if c == nil {
-		return false
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.aborted
-}
-
 // Ignore stops capturing for an attempt that carries several responses, whose
-// records set their ids explicitly.
+// records set their ids explicitly and are never held for the attempt's end.
 func Ignore(ctx context.Context) {
 	if c := from(ctx); c != nil {
 		c.mu.Lock()
@@ -159,24 +184,42 @@ func Current(ctx context.Context) string {
 	return c.id
 }
 
-// AfterFinal calls fn with the attempt's delivered id once the attempt has ended:
-// immediately when it already has, or when there is no capture (with ""), and on a
-// separate goroutine otherwise.
-func AfterFinal(ctx context.Context, fn func(id string)) {
+// AfterFinal calls fn with the attempt's outcome once the attempt has ended:
+// immediately when it already has, when there is no capture (with a zero Final) or
+// when the capture is ignored, and on a separate goroutine otherwise.
+func AfterFinal(ctx context.Context, fn func(Final)) {
 	c := from(ctx)
 	if c == nil {
-		fn("")
+		fn(Final{})
 		return
 	}
 	c.mu.Lock()
-	if c.final {
-		id := c.id
+	if c.ignored {
 		c.mu.Unlock()
-		fn(id)
+		fn(Final{})
+		return
+	}
+	if c.final {
+		final := c.result()
+		c.mu.Unlock()
+		fn(final)
 		return
 	}
 	c.waiters = append(c.waiters, fn)
 	c.mu.Unlock()
+}
+
+// Clean returns id when it is usable as a recorded response id, else "".
+func Clean(id string) string {
+	if id == "" || len(id) > maxIDLength {
+		return ""
+	}
+	for i := 0; i < len(id); i++ {
+		if id[i] <= ' ' || id[i] == 0x7f {
+			return ""
+		}
+	}
+	return id
 }
 
 func from(ctx context.Context) *capture {
@@ -201,6 +244,17 @@ func (c *capture) deliver(format string, payload []byte) {
 	c.scan(false)
 }
 
+// cancel ends an attempt whose context ended first. Only the end of the client's
+// request makes that an abort; the proxy also cancels attempts it has finished.
+func (c *capture) cancel() {
+	c.mu.Lock()
+	if !c.final && c.client.Err() != nil {
+		c.aborted = true
+	}
+	c.mu.Unlock()
+	c.finish()
+}
+
 func (c *capture) finish() {
 	c.mu.Lock()
 	if c.final {
@@ -210,17 +264,22 @@ func (c *capture) finish() {
 	if !c.searched && !c.ignored {
 		c.scan(true)
 	}
-	c.final = true
-	id, waiters := c.id, c.waiters
+	c.final, c.endedAt = true, time.Now()
+	final, waiters := c.result(), c.waiters
 	c.waiters, c.pending = nil, nil
 	c.mu.Unlock()
 	if len(waiters) > 0 {
 		go func() {
 			for _, waiter := range waiters {
-				waiter(id)
+				waiter(final)
 			}
 		}()
 	}
+}
+
+// result is the outcome of a final capture; c.mu must be held.
+func (c *capture) result() Final {
+	return Final{ID: c.id, Aborted: c.aborted && !c.ignored, EndedAt: c.endedAt}
 }
 
 // scan consumes complete JSON bodies, websocket frames and SSE events from the
@@ -325,22 +384,16 @@ func idFromJSON(format string, data []byte) string {
 			id = gjson.GetBytes(data, "response.id")
 		}
 	case formatOpenAI:
+		// Some OpenAI-compatible upstreams omit object; the client still sees the id.
 		switch gjson.GetBytes(data, "object").String() {
-		case "chat.completion", "chat.completion.chunk":
-			id = gjson.GetBytes(data, "id")
+		case "chat.completion", "chat.completion.chunk", "":
+			if gjson.GetBytes(data, "choices").Exists() || gjson.GetBytes(data, "object").Exists() {
+				id = gjson.GetBytes(data, "id")
+			}
 		}
 	}
 	if id.Type != gjson.String {
 		return ""
 	}
-	value := id.String()
-	if value == "" || len(value) > maxIDLength {
-		return ""
-	}
-	for i := 0; i < len(value); i++ {
-		if value[i] <= ' ' || value[i] == 0x7f {
-			return ""
-		}
-	}
-	return value
+	return Clean(id.String())
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -250,7 +251,7 @@ func (r *UsageReporter) SetResponseModel(model string) {
 // Call it on the goroutine that publishes.
 func (r *UsageReporter) SetResponseID(id string) {
 	if r != nil {
-		r.responseID = strings.TrimSpace(id)
+		r.responseID = responseid.Clean(strings.TrimSpace(id))
 	}
 }
 

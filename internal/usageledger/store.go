@@ -33,8 +33,6 @@ const (
 	dayLayout    = "2006-01-02"
 	metaVersion  = 1
 
-	// seqBlock is how many seq values one durable metadata write reserves.
-	seqBlock = 1024
 	// markInterval spaces the in-memory checkpoints, so a read skips at most this
 	// many rows of the file it starts in.
 	markInterval = 256
@@ -43,12 +41,12 @@ const (
 var errClosed = errors.New("usage ledger: store is closed")
 
 // Store is an append-only ledger: one JSONL file per UTC day of commit plus a
-// metadata file holding the ledger id and the seq reservation.
+// metadata file holding the ledger id and the highest seq ever pruned.
 //
-// Seq values are handed out from blocks whose upper bound is fsynced to the
-// metadata before use, so a seq is never reused, even when a crash loses rows a
-// reader already saw. Commit times never decrease, so the retained rows are always
-// a suffix of the ledger and seq order equals file order.
+// A row is fsynced before any read can return it, so every seq a reader saw is
+// still on disk after a crash, or recorded as pruned; the next seq always follows
+// both. Commit times never decrease, so the retained rows are always a suffix of
+// the ledger and seq order equals file order.
 type Store struct {
 	mu            sync.Mutex
 	dir           string
@@ -68,8 +66,9 @@ type Store struct {
 type ledgerMeta struct {
 	Version  int    `json:"version"`
 	LedgerID string `json:"ledger_id"`
-	// ReservedSeq is the highest seq that may have been assigned.
-	ReservedSeq uint64 `json:"reserved_seq"`
+	// PrunedSeq is the highest seq of any deleted day file, so seq continues
+	// past it when every file has been pruned.
+	PrunedSeq uint64 `json:"pruned_seq"`
 }
 
 // storedRow is one JSONL line: the served row plus its commit time in Unix
@@ -147,8 +146,7 @@ func (s *Store) load() error {
 		lastSeq = max(lastSeq, file.lastSeq)
 		s.lastCommit = max(s.lastCommit, file.lastCommit)
 	}
-	// Everything up to the reservation may have been handed out before a crash.
-	s.nextSeq = max(lastSeq, s.meta.ReservedSeq) + 1
+	s.nextSeq = max(lastSeq, s.meta.PrunedSeq) + 1
 	if created {
 		if errWrite := s.writeMeta(s.meta); errWrite != nil {
 			return errWrite
@@ -179,21 +177,23 @@ func (s *Store) SetRetentionDays(days int) {
 // seq. A failed write still consumes its seq, so a partial line can never collide
 // with a later row.
 func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
+	return s.append(record, time.Time{})
+}
+
+// append commits a record whose attempt ended at endedAt; zero means unknown.
+func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return 0, errClosed
 	}
 	now := s.now()
-	if errReserve := s.reserveSeq(); errReserve != nil {
-		return 0, errReserve
-	}
 	file, errFile := s.activeFile(now)
 	if errFile != nil {
 		return 0, errFile
 	}
 	committedMs := max(now.UnixMilli(), s.lastCommit)
-	row := storedRow{Row: rowFromRecord(record, now), CommittedMs: committedMs}
+	row := storedRow{Row: rowFromRecord(record, now, endedAt), CommittedMs: committedMs}
 	row.Seq = s.nextSeq
 	s.nextSeq++
 	line, errMarshal := json.Marshal(row)
@@ -240,20 +240,6 @@ func (s *Store) discardTail(file *dayFile, offset int64, written int) {
 		return
 	}
 	file.size = offset
-}
-
-// reserveSeq durably extends the seq reservation before the next seq is used.
-func (s *Store) reserveSeq() error {
-	if s.nextSeq <= s.meta.ReservedSeq {
-		return nil
-	}
-	next := s.meta
-	next.ReservedSeq = s.nextSeq + seqBlock - 1
-	if errWrite := s.writeMeta(next); errWrite != nil {
-		return errWrite
-	}
-	s.meta = next
-	return nil
 }
 
 // Query returns rows with seq > after in ascending order, scanning at most limit
@@ -461,17 +447,16 @@ func (s *Store) activeFile(now time.Time) (*dayFile, error) {
 		last = &dayFile{day: day, path: filepath.Join(s.dir, filePrefix+day+fileSuffix)}
 		s.files = append(s.files, last)
 	}
-	_, errStat := os.Stat(last.path)
 	handle, errOpen := os.OpenFile(last.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if errOpen != nil {
 		return nil, fmt.Errorf("usage ledger: open %s: %w", last.path, errOpen)
 	}
-	if errors.Is(errStat, os.ErrNotExist) {
-		// The new file's directory entry must be durable before reads serve its rows.
-		if errSync := syncDir(s.dir); errSync != nil {
-			_ = handle.Close()
-			return nil, errSync
-		}
+	// The file's directory entry must be durable before reads serve its rows. It
+	// is synced on every open, which is rare, so a failed sync is retried with the
+	// next append even though the file now exists.
+	if errSync := syncDir(s.dir); errSync != nil {
+		_ = handle.Close()
+		return nil, errSync
 	}
 	s.active = handle
 	return last, nil
@@ -490,6 +475,23 @@ func (s *Store) lastFile() *dayFile {
 // skip it by its commit times.
 func (s *Store) prune(now time.Time) {
 	cutoff := s.cutoff(now)
+	// Record the highest seq about to be deleted first, so a later restart never
+	// reuses it; without that record nothing is deleted.
+	pruned := s.meta.PrunedSeq
+	for _, file := range s.files {
+		if file.rows > 0 && file.lastCommit < cutoff {
+			pruned = max(pruned, file.lastSeq)
+		}
+	}
+	if pruned > s.meta.PrunedSeq {
+		next := s.meta
+		next.PrunedSeq = pruned
+		if errWrite := s.writeMeta(next); errWrite != nil {
+			log.WithError(errWrite).Warn("usage ledger: retention postponed")
+			return
+		}
+		s.meta = next
+	}
 	kept := s.files[:0]
 	for i, file := range s.files {
 		last := i == len(s.files)-1

@@ -155,7 +155,15 @@ func (ledgerPlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 	if !coreusage.ValidAttributionValue(record.ParentAgentID) {
 		record.ParentAgentID = ""
 	}
-	if responseid.Aborted(ctx) && !record.Failed {
+	// Publish queues a record once its attempt has ended, so this reads the final
+	// outcome at once; an attempt that sets ids itself reports a zero outcome.
+	responseid.AfterFinal(ctx, func(final responseid.Final) {
+		appendRecord(record, final)
+	})
+}
+
+func appendRecord(record coreusage.Record, final responseid.Final) {
+	if final.Aborted && !record.Failed {
 		// The client left before the response finished; usage accounting keeps its
 		// own classification, but the ledger reports the attempt as aborted.
 		record.Failed = true
@@ -166,7 +174,7 @@ func (ledgerPlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 		logDroppedRecord(errUnavailable)
 		return
 	}
-	if _, errAppend := current.AppendRecord(record); errAppend != nil {
+	if _, errAppend := current.append(record, final.EndedAt); errAppend != nil {
 		logDroppedRecord(errAppend)
 	}
 }
