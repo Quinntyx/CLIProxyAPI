@@ -1,8 +1,10 @@
-//go:build !unix
+//go:build !unix && !windows
 
 package usageledger
 
 import "os"
 
-// lockDir is a no-op where flock is unavailable; run one writer per directory.
+const lockSupported = false
+
+// lockDir is a no-op where no file lock is available; run one writer per directory.
 func lockDir(string) (*os.File, error) { return nil, nil }

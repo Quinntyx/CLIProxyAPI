@@ -86,12 +86,13 @@ func newLedgerTestServer(t *testing.T, enabled bool) (*httptest.Server, *ledgerU
 	upstreamServer := httptest.NewServer(upstream)
 	t.Cleanup(upstreamServer.Close)
 
+	t.Setenv("WRITABLE_PATH", "")
 	tmp := t.TempDir()
 	cfg := &proxyconfig.Config{
 		SDKConfig:        sdkconfig.SDKConfig{APIKeys: []string{"client-key"}},
 		AuthDir:          filepath.Join(tmp, "auth"),
 		RemoteManagement: proxyconfig.RemoteManagement{SecretKey: ledgerTestKey},
-		RequestLedger:    proxyconfig.RequestLedgerConfig{Enabled: enabled, Dir: filepath.Join(tmp, "ledger")},
+		RequestLedger:    proxyconfig.RequestLedgerConfig{Enabled: enabled},
 	}
 	if err := os.MkdirAll(cfg.AuthDir, 0o700); err != nil {
 		t.Fatal(err)
@@ -322,6 +323,7 @@ func TestUsageRequestsEndpointErrors(t *testing.T) {
 		"?after=-1", "?after=abc", "?after=", "?after=1&after=2", "?after=18446744073709551616",
 		"?limit=0", "?limit=1001", "?limit=+5", "?limit=x", "?limit=1&limit=2",
 		"?tag_prefix=", "?tag_prefix=a%20b", "?tag_prefix=" + strings.Repeat("a", 513), "?tag_prefix=a&tag_prefix=b",
+		"?tag_prefix=%zz", "?after=12&after=%zz", "?after=1;limit=5",
 	} {
 		status, body := getLedgerPage(t, proxy, query, ledgerTestKey)
 		if status != http.StatusBadRequest || string(body) != `{"error":"invalid_query"}` {
@@ -342,5 +344,52 @@ func TestUsageRequestsEndpointDisabled(t *testing.T) {
 	status, body := getLedgerPage(t, proxy, "?after=0", ledgerTestKey)
 	if status != http.StatusServiceUnavailable || string(body) != string(fixture) {
 		t.Fatalf("disabled: %d %s", status, body)
+	}
+}
+
+// On translated paths the recorded id must be the one in the translated body the
+// client receives, not the upstream id.
+func TestLedgerRecordsTranslatedResponseIDs(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, true)
+	clientIDs := map[string]bool{}
+	for _, call := range []struct {
+		path, body, idPattern string
+	}{
+		{"/v1/chat/completions", fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel), `"id":"`},
+		{"/v1/chat/completions", fmt.Sprintf(`{"model":%q,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestClaudeModel), `"id":"`},
+		{"/v1/messages", fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}`, ledgerTestCodexModel), `"message":{"id":"`},
+	} {
+		req, err := http.NewRequest(http.MethodPost, proxy.URL+call.path, strings.NewReader(call.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer client-key")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Usage-Tag", ledgerTestTag)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s: %d %s", call.path, resp.StatusCode, payload)
+		}
+		_, rest, found := strings.Cut(string(payload), call.idPattern)
+		id, _, _ := strings.Cut(rest, `"`)
+		if !found || id == "" {
+			t.Fatalf("POST %s: no response id in %s", call.path, payload)
+		}
+		clientIDs[id] = true
+	}
+
+	page := waitForLedgerRows(t, proxy, 3)
+	if len(page.Requests) != 3 {
+		t.Fatalf("ledger rows = %d, want 3", len(page.Requests))
+	}
+	for _, row := range page.Requests {
+		if row.ResponseID == nil || !clientIDs[*row.ResponseID] {
+			t.Fatalf("row response id %v not among the ids the client received %v", row.ResponseID, clientIDs)
+		}
 	}
 }

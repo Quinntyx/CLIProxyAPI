@@ -9,6 +9,8 @@ import (
 	"syscall"
 )
 
+const lockSupported = true
+
 // lockDir takes an exclusive advisory lock so two processes never append to one ledger.
 func lockDir(dir string) (*os.File, error) {
 	path := filepath.Join(dir, lockFileName)

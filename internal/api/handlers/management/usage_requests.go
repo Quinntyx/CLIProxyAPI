@@ -23,7 +23,7 @@ func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request_ledger_disabled"})
 		return
 	}
-	after, limit, tagPrefix, ok := parseUsageRequestsQuery(c.Request.URL.Query())
+	after, limit, tagPrefix, ok := parseUsageRequestsQuery(c.Request.URL.RawQuery)
 	if !ok {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_query"})
 		return
@@ -41,8 +41,13 @@ func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
 	c.JSON(http.StatusOK, page)
 }
 
-// parseUsageRequestsQuery validates after, limit and tag_prefix; each may appear at most once.
-func parseUsageRequestsQuery(query url.Values) (after uint64, limit int, tagPrefix string, ok bool) {
+// parseUsageRequestsQuery validates after, limit and tag_prefix; each may appear at
+// most once, and a query that does not decode cleanly is rejected as a whole.
+func parseUsageRequestsQuery(rawQuery string) (after uint64, limit int, tagPrefix string, ok bool) {
+	query, errParse := url.ParseQuery(rawQuery)
+	if errParse != nil {
+		return 0, 0, "", false
+	}
 	limit = usageRequestsDefaultLimit
 	for _, name := range []string{"after", "limit", "tag_prefix"} {
 		values, present := query[name]

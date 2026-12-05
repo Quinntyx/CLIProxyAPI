@@ -2,7 +2,6 @@ package usageledger
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -17,7 +16,6 @@ import (
 	"github.com/google/uuid"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
-	"github.com/tidwall/gjson"
 )
 
 const (
@@ -33,16 +31,22 @@ const (
 	dayLayout    = "2006-01-02"
 	metaVersion  = 1
 
-	// markInterval spaces the in-memory seq-to-offset checkpoints, so a page read
-	// skips at most this many rows of the file it starts in.
+	// seqBlock is how many seq values one durable metadata write reserves.
+	seqBlock = 1024
+	// markInterval spaces the in-memory checkpoints, so a read skips at most this
+	// many rows of the file it starts in.
 	markInterval = 256
 )
 
 var errClosed = errors.New("usage ledger: store is closed")
 
 // Store is an append-only ledger: one JSONL file per UTC day of commit plus a
-// metadata file holding the ledger id and the seq high-water mark. Files are only
-// ever appended to, so rows are immutable and seq order equals file order.
+// metadata file holding the ledger id and the seq reservation.
+//
+// Seq values are handed out from blocks whose upper bound is fsynced to the
+// metadata before use, so a seq is never reused, even when a crash loses rows a
+// reader already saw. Commit times never decrease, so the retained rows are always
+// a suffix of the ledger and seq order equals file order.
 type Store struct {
 	mu            sync.Mutex
 	dir           string
@@ -50,6 +54,7 @@ type Store struct {
 	now           func() time.Time
 	meta          ledgerMeta
 	nextSeq       uint64
+	lastCommit    int64
 	files         []*dayFile
 	active        *os.File
 	lock          *os.File
@@ -59,29 +64,38 @@ type Store struct {
 type ledgerMeta struct {
 	Version  int    `json:"version"`
 	LedgerID string `json:"ledger_id"`
-	// LastSeq is persisted before files are pruned so seq never repeats.
-	LastSeq uint64 `json:"last_seq"`
+	// ReservedSeq is the highest seq that may have been assigned.
+	ReservedSeq uint64 `json:"reserved_seq"`
+}
+
+// storedRow is one JSONL line: the served row plus its commit time in Unix
+// milliseconds, which drives retention and is never served.
+type storedRow struct {
+	Row
+	CommittedMs int64 `json:"committed_ms"`
 }
 
 type dayFile struct {
-	day      string
-	path     string
-	firstSeq uint64
-	lastSeq  uint64
-	rows     int
-	size     int64
-	marks    []seqOffset
-	// torn reports that the file ends inside a line, left by an interrupted write.
+	day        string
+	path       string
+	firstSeq   uint64
+	lastSeq    uint64
+	lastCommit int64
+	rows       int
+	size       int64
+	marks      []checkpoint
+	// torn reports a partial line at the end that could not be truncated.
 	torn bool
 }
 
-type seqOffset struct {
-	seq    uint64
-	offset int64
+type checkpoint struct {
+	seq         uint64
+	committedMs int64
+	offset      int64
 }
 
-// Open opens or creates the ledger in dir. now is the clock used for commit days,
-// pruning and server time; nil means time.Now.
+// Open opens or creates the ledger in dir. now is the clock used for commit times,
+// retention and server time; nil means time.Now.
 func Open(dir string, retentionDays int, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
@@ -95,20 +109,21 @@ func Open(dir string, retentionDays int, now func() time.Time) (*Store, error) {
 	}
 	s := &Store{dir: dir, now: now, lock: lock}
 	s.SetRetentionDays(retentionDays)
-	opened := false
-	defer func() {
-		if !opened {
-			s.releaseLock()
-		}
-	}()
+	if errLoad := s.load(); errLoad != nil {
+		s.releaseLock()
+		return nil, errLoad
+	}
+	return s, nil
+}
 
+func (s *Store) load() error {
 	created, errMeta := s.loadMeta()
 	if errMeta != nil {
-		return nil, errMeta
+		return errMeta
 	}
-	entries, errRead := os.ReadDir(dir)
+	entries, errRead := os.ReadDir(s.dir)
 	if errRead != nil {
-		return nil, fmt.Errorf("usage ledger: list %s: %w", dir, errRead)
+		return fmt.Errorf("usage ledger: list %s: %w", s.dir, errRead)
 	}
 	var lastSeq uint64
 	for _, entry := range entries {
@@ -116,24 +131,26 @@ func Open(dir string, retentionDays int, now func() time.Time) (*Store, error) {
 		if !ok || entry.IsDir() {
 			continue
 		}
-		file, errScan := scanDayFile(filepath.Join(dir, entry.Name()), day)
+		file, errScan := scanDayFile(filepath.Join(s.dir, entry.Name()), day)
 		if errScan != nil {
-			return nil, errScan
+			return errScan
 		}
 		s.files = append(s.files, file)
-		lastSeq = max(lastSeq, file.lastSeq)
 	}
 	sort.Slice(s.files, func(i, j int) bool { return s.files[i].day < s.files[j].day })
-	s.nextSeq = max(lastSeq, s.meta.LastSeq) + 1
+	for _, file := range s.files {
+		lastSeq = max(lastSeq, file.lastSeq)
+		s.lastCommit = max(s.lastCommit, file.lastCommit)
+	}
+	// Everything up to the reservation may have been handed out before a crash.
+	s.nextSeq = max(lastSeq, s.meta.ReservedSeq) + 1
 	if created {
-		s.meta.LastSeq = s.nextSeq - 1
-		if errWrite := s.writeMeta(); errWrite != nil {
-			return nil, errWrite
+		if errWrite := s.writeMeta(s.meta); errWrite != nil {
+			return errWrite
 		}
 	}
-	s.prune()
-	opened = true
-	return s, nil
+	s.prune(s.now())
+	return nil
 }
 
 // LedgerID returns the random id created with the store.
@@ -143,7 +160,7 @@ func (s *Store) LedgerID() string {
 	return s.meta.LedgerID
 }
 
-// SetRetentionDays changes how many whole UTC days are kept before the current one.
+// SetRetentionDays changes how long rows are kept after their commit.
 func (s *Store) SetRetentionDays(days int) {
 	if days <= 0 {
 		days = DefaultRetentionDays
@@ -154,6 +171,8 @@ func (s *Store) SetRetentionDays(days int) {
 }
 
 // AppendRecord commits one usage record as the next row and returns its seq.
+// A failed write still consumes its seq, so a partial line can never collide with
+// a later row.
 func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -161,39 +180,76 @@ func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 		return 0, errClosed
 	}
 	now := s.now()
+	if errReserve := s.reserveSeq(); errReserve != nil {
+		return 0, errReserve
+	}
 	file, errFile := s.activeFile(now)
 	if errFile != nil {
 		return 0, errFile
 	}
-	row := rowFromRecord(record, now)
+	committedMs := max(now.UnixMilli(), s.lastCommit)
+	row := storedRow{Row: rowFromRecord(record, now), CommittedMs: committedMs}
 	row.Seq = s.nextSeq
+	s.nextSeq++
 	line, errMarshal := json.Marshal(row)
 	if errMarshal != nil {
 		return 0, fmt.Errorf("usage ledger: encode row: %w", errMarshal)
 	}
-	buf := make([]byte, 0, len(line)+2)
+	line = append(line, '\n')
 	if file.torn {
-		buf = append(buf, '\n')
+		line = append([]byte{'\n'}, line...)
 	}
-	offset := file.size + int64(len(buf))
-	buf = append(append(buf, line...), '\n')
-	n, errWrite := s.active.Write(buf)
-	file.size += int64(n)
-	if errWrite != nil || n < len(buf) {
-		file.torn = file.torn || n > 0
-		if errWrite == nil {
-			errWrite = io.ErrShortWrite
+	offset := file.size
+	n, errWrite := s.active.Write(line)
+	if errWrite == nil && n < len(line) {
+		errWrite = io.ErrShortWrite
+	}
+	if errWrite != nil {
+		if n > 0 {
+			s.discardTail(file, offset)
 		}
 		return 0, fmt.Errorf("usage ledger: append to %s: %w", file.path, errWrite)
 	}
-	file.torn = false
-	file.addRow(row.Seq, offset)
-	s.nextSeq++
+	file.size += int64(n)
+	if file.torn {
+		offset++
+		file.torn = false
+	}
+	file.addRow(row.Seq, committedMs, offset)
+	s.lastCommit = committedMs
 	return row.Seq, nil
 }
 
+// discardTail removes a partial line so the next row starts on a line boundary.
+// When truncation fails the next row starts with a newline instead; the partial
+// line holds a consumed seq, so it can never collide with a later row.
+func (s *Store) discardTail(file *dayFile, offset int64) {
+	if errTruncate := s.active.Truncate(offset); errTruncate != nil {
+		log.WithError(errTruncate).Errorf("usage ledger: could not discard a partial row in %s", file.path)
+		file.size = offset
+		file.torn = true
+		return
+	}
+	file.size = offset
+}
+
+// reserveSeq durably extends the seq reservation before the next seq is used.
+func (s *Store) reserveSeq() error {
+	if s.nextSeq <= s.meta.ReservedSeq {
+		return nil
+	}
+	next := s.meta
+	next.ReservedSeq = s.nextSeq + seqBlock - 1
+	if errWrite := s.writeMeta(next); errWrite != nil {
+		return errWrite
+	}
+	s.meta = next
+	return nil
+}
+
 // Query returns rows with seq > after in ascending order, scanning at most limit
-// rows and keeping those whose tag starts with tagPrefix. Reading never removes rows.
+// retained rows and keeping those whose tag starts with tagPrefix. Reading never
+// removes rows.
 func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -201,36 +257,39 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 		return Page{}, errClosed
 	}
 	now := s.now()
-	s.prune()
+	s.prune(now)
 	page := Page{
 		LedgerID:   s.meta.LedgerID,
 		ServerTime: formatTime(now),
 		NextCursor: after,
 		Requests:   []Row{},
 	}
+	oldest, errOldest := s.oldestRetained(s.cutoff(now))
+	if errOldest != nil {
+		return Page{}, errOldest
+	}
+	if oldest == 0 {
+		return page, nil
+	}
+	page.OldestSeq = oldest
+	start := max(after+1, oldest)
 	var newest uint64
 	for _, file := range s.files {
-		if file.rows == 0 {
-			continue
-		}
-		if page.OldestSeq == 0 {
-			page.OldestSeq = file.firstSeq
-		}
-		newest = file.lastSeq
+		newest = max(newest, file.lastSeq)
 	}
 	scanned := 0
 	for _, file := range s.files {
-		if file.rows == 0 || file.lastSeq <= after {
+		if file.lastSeq < start {
 			continue
 		}
-		done, errScan := file.scan(file.offsetFor(after+1), func(row Row) bool {
-			if row.Seq <= after {
+		done, errScan := file.scan(file.offsetForSeq(start), func(row storedRow) bool {
+			if row.Seq < start {
 				return true
 			}
 			scanned++
 			page.NextCursor = row.Seq
 			if strings.HasPrefix(row.Tag, tagPrefix) {
-				page.Requests = append(page.Requests, row)
+				page.Requests = append(page.Requests, row.Row)
 			}
 			if scanned == limit {
 				page.HasMore = row.Seq < newest
@@ -248,11 +307,29 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	return page, nil
 }
 
-// Close syncs and closes the active file. Later calls fail with errClosed.
+// oldestRetained returns the seq of the first row committed at or after cutoff,
+// or 0 when no row is retained. prune has already removed fully expired files.
+func (s *Store) oldestRetained(cutoff int64) (uint64, error) {
+	if len(s.files) == 0 {
+		return 0, nil
+	}
+	file := s.files[0]
+	var oldest uint64
+	_, errScan := file.scan(file.offsetForCommit(cutoff), func(row storedRow) bool {
+		if row.CommittedMs < cutoff {
+			return true
+		}
+		oldest = row.Seq
+		return false
+	})
+	return oldest, errScan
+}
+
+// Close syncs and closes the active file and releases the directory lock.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.closed {
+	if s.lock == nil {
 		return nil
 	}
 	s.closed = true
@@ -284,31 +361,36 @@ func (s *Store) closeActive() error {
 	return errSync
 }
 
+func (s *Store) cutoff(now time.Time) int64 {
+	return now.AddDate(0, 0, -s.retentionDays).UnixMilli()
+}
+
 // activeFile returns the file for the current commit day, opening it for append.
 // A clock that moved backwards keeps writing the newest file so seq order holds.
 func (s *Store) activeFile(now time.Time) (*dayFile, error) {
 	day := now.UTC().Format(dayLayout)
-	if last := s.lastFile(); last != nil && last.day >= day {
-		day = last.day
+	last := s.lastFile()
+	if last != nil && last.day >= day {
 		if s.active != nil {
 			return last, nil
 		}
+		day = last.day
 	}
 	if errClose := s.closeActive(); errClose != nil {
 		log.WithError(errClose).Warn("usage ledger: close previous day file")
 	}
-	file := s.lastFile()
-	if file == nil || file.day != day {
-		file = &dayFile{day: day, path: filepath.Join(s.dir, filePrefix+day+fileSuffix)}
-		s.files = append(s.files, file)
+	s.prune(now)
+	last = s.lastFile()
+	if last == nil || last.day != day {
+		last = &dayFile{day: day, path: filepath.Join(s.dir, filePrefix+day+fileSuffix)}
+		s.files = append(s.files, last)
 	}
-	handle, errOpen := os.OpenFile(file.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	handle, errOpen := os.OpenFile(last.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 	if errOpen != nil {
-		return nil, fmt.Errorf("usage ledger: open %s: %w", file.path, errOpen)
+		return nil, fmt.Errorf("usage ledger: open %s: %w", last.path, errOpen)
 	}
 	s.active = handle
-	s.prune()
-	return file, nil
+	return last, nil
 }
 
 func (s *Store) lastFile() *dayFile {
@@ -318,25 +400,16 @@ func (s *Store) lastFile() *dayFile {
 	return s.files[len(s.files)-1]
 }
 
-// prune deletes day files older than the retention window. The seq high-water
-// mark is persisted first, so seq stays strictly increasing after every file is gone.
-func (s *Store) prune() {
-	cutoff := s.now().UTC().AddDate(0, 0, -s.retentionDays).Format(dayLayout)
+// prune deletes day files whose every row is past retention. An empty file is
+// the one being started and is kept.
+func (s *Store) prune(now time.Time) {
+	cutoff := s.cutoff(now)
 	expired := 0
-	for expired < len(s.files) && s.files[expired].day < cutoff {
+	for expired < len(s.files) && s.files[expired].rows > 0 && s.files[expired].lastCommit < cutoff {
 		expired++
 	}
 	if expired == 0 {
 		return
-	}
-	if s.meta.LastSeq < s.nextSeq-1 {
-		previous := s.meta.LastSeq
-		s.meta.LastSeq = s.nextSeq - 1
-		if errWrite := s.writeMeta(); errWrite != nil {
-			s.meta.LastSeq = previous
-			log.WithError(errWrite).Warn("usage ledger: skip pruning until the seq high-water mark is saved")
-			return
-		}
 	}
 	if expired == len(s.files) {
 		if errClose := s.closeActive(); errClose != nil {
@@ -346,11 +419,11 @@ func (s *Store) prune() {
 	kept := s.files[:0]
 	for i, file := range s.files {
 		if i < expired {
-			if errRemove := os.Remove(file.path); errRemove == nil || errors.Is(errRemove, os.ErrNotExist) {
+			errRemove := os.Remove(file.path)
+			if errRemove == nil || errors.Is(errRemove, os.ErrNotExist) {
 				continue
-			} else {
-				log.WithError(errRemove).Warnf("usage ledger: prune %s", file.path)
 			}
+			log.WithError(errRemove).Warnf("usage ledger: prune %s", file.path)
 		}
 		kept = append(kept, file)
 	}
@@ -376,9 +449,9 @@ func (s *Store) loadMeta() (created bool, err error) {
 	return false, nil
 }
 
-// writeMeta replaces the metadata file atomically.
-func (s *Store) writeMeta() error {
-	raw, errMarshal := json.Marshal(s.meta)
+// writeMeta durably replaces the metadata file.
+func (s *Store) writeMeta(meta ledgerMeta) error {
+	raw, errMarshal := json.Marshal(meta)
 	if errMarshal != nil {
 		return errMarshal
 	}
@@ -397,10 +470,23 @@ func (s *Store) writeMeta() error {
 		errWrite = os.Rename(tmp.Name(), filepath.Join(s.dir, metaFileName))
 	}
 	if errWrite != nil {
-		_ = os.Remove(tmp.Name())
+		if errRemove := os.Remove(tmp.Name()); errRemove != nil && !errors.Is(errRemove, os.ErrNotExist) {
+			log.WithError(errRemove).Warn("usage ledger: remove temporary metadata")
+		}
 		return fmt.Errorf("usage ledger: write metadata: %w", errWrite)
 	}
+	syncDir(s.dir)
 	return nil
+}
+
+// syncDir makes a rename durable where the platform supports syncing directories.
+func syncDir(dir string) {
+	handle, errOpen := os.Open(dir)
+	if errOpen != nil {
+		return
+	}
+	_ = handle.Sync()
+	_ = handle.Close()
 }
 
 func dayFromFileName(name string) (string, bool) {
@@ -414,52 +500,71 @@ func dayFromFileName(name string) (string, bool) {
 	return day, true
 }
 
-// scanDayFile rebuilds the in-memory index of one day file. Lines that are torn,
-// undecodable or out of seq order are skipped, never rewritten.
+// scanDayFile rebuilds the in-memory index of one day file and truncates a torn
+// final line left by an interrupted write. Complete lines that do not decode, or
+// break seq order, are skipped and left in place.
 func scanDayFile(path, day string) (*dayFile, error) {
 	file := &dayFile{day: day, path: path}
 	handle, errOpen := os.Open(path)
 	if errOpen != nil {
 		return nil, fmt.Errorf("usage ledger: open %s: %w", path, errOpen)
 	}
-	defer func() {
-		if errClose := handle.Close(); errClose != nil {
-			log.WithError(errClose).Warnf("usage ledger: close %s", path)
-		}
-	}()
 	reader := bufio.NewReader(handle)
+	torn := false
 	for {
 		line, errLine := reader.ReadBytes('\n')
-		offset := file.size
-		file.size += int64(len(line))
-		if len(line) > 0 && line[len(line)-1] != '\n' {
-			file.torn = true
-		} else if seq := gjson.GetBytes(line, "seq").Uint(); seq > file.lastSeq && gjson.ValidBytes(line) {
-			file.addRow(seq, offset)
-		}
 		if errors.Is(errLine, io.EOF) {
-			return file, nil
+			torn = len(line) > 0
+			break
 		}
 		if errLine != nil {
+			_ = handle.Close()
 			return nil, fmt.Errorf("usage ledger: read %s: %w", path, errLine)
 		}
+		offset := file.size
+		file.size += int64(len(line))
+		var row storedRow
+		if json.Unmarshal(line, &row) == nil && row.Seq > file.lastSeq {
+			file.addRow(row.Seq, row.CommittedMs, offset)
+		}
 	}
+	if errClose := handle.Close(); errClose != nil {
+		return nil, fmt.Errorf("usage ledger: close %s: %w", path, errClose)
+	}
+	if torn {
+		if errTruncate := os.Truncate(path, file.size); errTruncate != nil {
+			return nil, fmt.Errorf("usage ledger: truncate torn row in %s: %w", path, errTruncate)
+		}
+		log.Warnf("usage ledger: discarded a partial row at the end of %s", path)
+	}
+	return file, nil
 }
 
-func (f *dayFile) addRow(seq uint64, offset int64) {
+func (f *dayFile) addRow(seq uint64, committedMs int64, offset int64) {
 	if f.rows%markInterval == 0 {
-		f.marks = append(f.marks, seqOffset{seq: seq, offset: offset})
+		f.marks = append(f.marks, checkpoint{seq: seq, committedMs: committedMs, offset: offset})
 	}
 	if f.rows == 0 {
 		f.firstSeq = seq
 	}
 	f.lastSeq = seq
+	f.lastCommit = max(f.lastCommit, committedMs)
 	f.rows++
 }
 
-// offsetFor returns the offset of the last checkpoint at or before seq.
-func (f *dayFile) offsetFor(seq uint64) int64 {
+// offsetForSeq returns the offset of the last checkpoint at or before seq.
+func (f *dayFile) offsetForSeq(seq uint64) int64 {
 	i := sort.Search(len(f.marks), func(i int) bool { return f.marks[i].seq > seq })
+	return f.markOffset(i)
+}
+
+// offsetForCommit returns the offset of the last checkpoint committed before cutoff.
+func (f *dayFile) offsetForCommit(cutoff int64) int64 {
+	i := sort.Search(len(f.marks), func(i int) bool { return f.marks[i].committedMs >= cutoff })
+	return f.markOffset(i)
+}
+
+func (f *dayFile) markOffset(i int) int64 {
 	if i == 0 {
 		return 0
 	}
@@ -468,7 +573,7 @@ func (f *dayFile) offsetFor(seq uint64) int64 {
 
 // scan decodes rows from offset in seq order until visit returns false (done=true)
 // or the indexed end of the file is reached.
-func (f *dayFile) scan(offset int64, visit func(Row) bool) (done bool, err error) {
+func (f *dayFile) scan(offset int64, visit func(storedRow) bool) (done bool, err error) {
 	handle, errOpen := os.Open(f.path)
 	if errOpen != nil {
 		return false, fmt.Errorf("usage ledger: open %s: %w", f.path, errOpen)
@@ -482,20 +587,19 @@ func (f *dayFile) scan(offset int64, visit func(Row) bool) (done bool, err error
 	var previous uint64
 	for {
 		line, errLine := reader.ReadBytes('\n')
-		if len(line) > 0 && line[len(line)-1] == '\n' {
-			var row Row
-			if json.Unmarshal(bytes.TrimSpace(line), &row) == nil && row.Seq > previous {
-				previous = row.Seq
-				if !visit(row) {
-					return true, nil
-				}
-			}
-		}
 		if errors.Is(errLine, io.EOF) {
 			return false, nil
 		}
 		if errLine != nil {
 			return false, fmt.Errorf("usage ledger: read %s: %w", f.path, errLine)
+		}
+		var row storedRow
+		if json.Unmarshal(line, &row) != nil || row.Seq <= previous {
+			continue
+		}
+		previous = row.Seq
+		if !visit(row) {
+			return true, nil
 		}
 	}
 }

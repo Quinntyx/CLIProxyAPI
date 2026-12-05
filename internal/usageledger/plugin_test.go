@@ -2,6 +2,7 @@ package usageledger
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -10,11 +11,16 @@ import (
 
 func TestPluginRecordsOnlyTaggedRequestsWhileEnabled(t *testing.T) {
 	t.Cleanup(func() { Configure(nil) })
-	cfg := &config.Config{RequestLedger: config.RequestLedgerConfig{Enabled: true, Dir: t.TempDir()}}
+	t.Setenv("WRITABLE_PATH", "")
+	authDir := t.TempDir()
+	cfg := &config.Config{AuthDir: authDir, RequestLedger: config.RequestLedgerConfig{Enabled: true}}
 	Configure(cfg)
 	store, enabled := Current()
 	if store == nil || !enabled {
 		t.Fatalf("Current() = %v, %v after enabling", store, enabled)
+	}
+	if want := filepath.Join(authDir, "usage-ledger"); store.dir != want {
+		t.Fatalf("ledger dir = %s, want %s", store.dir, want)
 	}
 
 	plugin := ledgerPlugin{}

@@ -383,7 +383,6 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	if helps.ApplyPatchTranslationError(param) != nil || len(out) == 0 {
 		return cliproxyexecutor.Response{}, statusErr{code: http.StatusBadGateway, msg: helps.ApplyPatchUpstreamErrorMessage}
 	}
-	reporter.ObserveClientResponseID(responseFormat, out)
 	if upstreamStream {
 		streamUsage.Publish(ctx, reporter)
 	} else {

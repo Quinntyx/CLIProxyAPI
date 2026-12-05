@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -54,7 +55,8 @@ type Record struct {
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
 	// ResponseID is the response id as delivered to the client, empty when it
-	// could not be observed reliably on the serving path.
+	// could not be observed reliably on the serving path. Publish fills it from
+	// the attempt's responseid capture when unset.
 	ResponseID string
 	// UsageTag is the validated X-Usage-Tag of the inbound request.
 	UsageTag string
@@ -412,6 +414,9 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		} else if trID := internallogging.GetRequestID(ctx); trID != "" {
 			record.TraceID = trID
 		}
+	}
+	if record.ResponseID == "" {
+		record.ResponseID = responseid.FromContext(ctx)
 	}
 	if record.UsageTag == "" && record.AgentID == "" && record.ParentAgentID == "" {
 		attribution := AttributionFromContext(ctx)

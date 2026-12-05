@@ -3,7 +3,6 @@ package usageledger
 import (
 	"context"
 	"path/filepath"
-	"strings"
 	"sync"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
@@ -72,12 +71,9 @@ func Current() (*Store, bool) {
 	return store, enabled
 }
 
-// resolveDir picks request-ledger.dir, then $WRITABLE_PATH/usage-ledger, then
-// usage-ledger inside the auth directory.
+// resolveDir keeps the ledger with the proxy's other writable state:
+// $WRITABLE_PATH/usage-ledger, else usage-ledger inside the auth directory.
 func resolveDir(cfg *config.Config) (string, error) {
-	if dir := strings.TrimSpace(cfg.RequestLedger.Dir); dir != "" {
-		return util.ResolveAuthDir(dir)
-	}
 	if base := util.WritablePath(); base != "" {
 		return filepath.Join(base, "usage-ledger"), nil
 	}

@@ -62,10 +62,9 @@ type UsageReporter struct {
 	// model, so later frames skip parsing entirely.
 	responseModelFinal atomic.Bool
 
-	responseIDMu sync.Mutex
-	// responseID holds the first response id observed in client-visible output.
-	responseID    string
-	responseIDSet atomic.Bool
+	// responseID overrides the attempt's captured response id for executors that
+	// serve several responses in one attempt.
+	responseID string
 
 	upstreamModelMu sync.RWMutex
 	// upstreamModel holds the canonical upstream model expected to be served when
@@ -245,6 +244,14 @@ func (r *UsageReporter) SetResponseModel(model string) {
 	r.responseModelMu.Lock()
 	r.responseModel = model
 	r.responseModelMu.Unlock()
+}
+
+// SetResponseID sets the client-visible response id of this reporter's records.
+// Call it on the goroutine that publishes.
+func (r *UsageReporter) SetResponseID(id string) {
+	if r != nil {
+		r.responseID = strings.TrimSpace(id)
+	}
 }
 
 // SetUpstreamModel records the upstream model expected to be served when it differs
@@ -658,7 +665,7 @@ func (r *UsageReporter) buildRecordForModel(model string, detail usage.Detail, f
 		ServiceTier:         r.serviceTier,
 		ResponseServiceTier: strings.TrimSpace(detail.ResponseServiceTier),
 		ResponseModel:       responseModel,
-		ResponseID:          r.ResponseID(),
+		ResponseID:          r.responseID,
 		Generate:            usage.GenerateFlag(r.generate),
 		Stream:              r.stream,
 		RequestedAt:         r.requestedAt,

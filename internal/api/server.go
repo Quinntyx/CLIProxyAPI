@@ -138,6 +138,9 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 			log.WithError(errDisableTrustedProxies).Error("failed to disable trusted proxy handling")
 		}
 	}
+	// Strip X-Usage-Tag before anything else, including routes an engine
+	// configurator registers, can see or forward it.
+	engine.Use(middleware.UsageAttributionMiddleware())
 	if optionState.engineConfigurator != nil {
 		optionState.engineConfigurator(engine)
 	}
@@ -146,7 +149,6 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	engine.Use(logging.GinLogrusLogger())
 	engine.Use(logging.GinLogrusRecovery())
 	engine.Use(logging.CPATraceIDMiddleware())
-	engine.Use(middleware.UsageAttributionMiddleware())
 	for _, mw := range optionState.extraMiddleware {
 		engine.Use(mw)
 	}

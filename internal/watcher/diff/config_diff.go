@@ -47,9 +47,8 @@ func BuildConfigChangeDetails(oldCfg, newCfg *config.Config) []string {
 		changes = append(changes, fmt.Sprintf("redis-usage-queue-retention-seconds: %d -> %d", oldCfg.RedisUsageQueueRetentionSeconds, newCfg.RedisUsageQueueRetentionSeconds))
 	}
 	if oldCfg.RequestLedger != newCfg.RequestLedger {
-		changes = append(changes, fmt.Sprintf("request-ledger: enabled %t -> %t, retention-days %d -> %d, dir %q -> %q",
-			oldCfg.RequestLedger.Enabled, newCfg.RequestLedger.Enabled, oldCfg.RequestLedger.RetentionDays, newCfg.RequestLedger.RetentionDays,
-			oldCfg.RequestLedger.Dir, newCfg.RequestLedger.Dir))
+		changes = append(changes, fmt.Sprintf("request-ledger: enabled %t -> %t, retention-days %d -> %d",
+			oldCfg.RequestLedger.Enabled, newCfg.RequestLedger.Enabled, oldCfg.RequestLedger.RetentionDays, newCfg.RequestLedger.RetentionDays))
 	}
 	if oldCfg.DisableCooling != newCfg.DisableCooling {
 		changes = append(changes, fmt.Sprintf("disable-cooling: %t -> %t", oldCfg.DisableCooling, newCfg.DisableCooling))

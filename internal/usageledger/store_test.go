@@ -155,8 +155,42 @@ func TestSeqContinuesAcrossReopen(t *testing.T) {
 	if reopened.LedgerID() != ledgerID {
 		t.Fatalf("ledger id changed across reopen: %s -> %s", ledgerID, reopened.LedgerID())
 	}
-	if seq := appendTagged(t, reopened, "t"); seq != 4 {
-		t.Fatalf("seq after reopen = %d, want 4", seq)
+	next := appendTagged(t, reopened, "t")
+	if next <= 3 {
+		t.Fatalf("seq after reopen = %d, want > 3", next)
+	}
+	page, seqs := querySeqs(t, reopened, 0, 10, "")
+	if !equalSeqs(seqs, []uint64{1, 2, 3, next}) || page.OldestSeq != 1 {
+		t.Fatalf("seqs = %v oldest = %d", seqs, page.OldestSeq)
+	}
+}
+
+// Rows a reader saw can vanish when a power loss drops unsynced file data; their
+// seq values must never be handed out again.
+func TestSeqIsNotReusedAfterLostRows(t *testing.T) {
+	dir := t.TempDir()
+	clock := newTestClock()
+	store, err := Open(dir, 30, clock.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendTagged(t, store, "t")
+	path := filepath.Join(dir, "requests-2026-12-05.jsonl")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := appendTagged(t, store, "t")
+	if errClose := store.Close(); errClose != nil {
+		t.Fatal(errClose)
+	}
+	if err = os.Truncate(path, info.Size()); err != nil {
+		t.Fatal(err)
+	}
+
+	reopened := openTestStore(t, dir, 30, clock)
+	if next := appendTagged(t, reopened, "t"); next <= seen {
+		t.Fatalf("seq %d reused after losing row %d", next, seen)
 	}
 }
 
@@ -179,39 +213,63 @@ func TestSeqContinuesAfterEveryFileIsPruned(t *testing.T) {
 	if len(seqs) != 0 || page.OldestSeq != 0 {
 		t.Fatalf("expired rows still served: %v oldest=%d", seqs, page.OldestSeq)
 	}
-	if seq := appendTagged(t, reopened, "t"); seq != 3 {
-		t.Fatalf("seq after full prune = %d, want 3", seq)
+	if seq := appendTagged(t, reopened, "t"); seq <= 2 {
+		t.Fatalf("seq after full prune = %d, want > 2", seq)
 	}
 }
 
-func TestRetentionPrunesWholeExpiredDays(t *testing.T) {
+func TestRetentionHidesRowsByAgeAndDeletesExpiredFiles(t *testing.T) {
 	dir := t.TempDir()
 	clock := newTestClock()
+	start := clock.now
 	store := openTestStore(t, dir, 2, clock)
-	appendTagged(t, store, "t") // 2026-12-05
-	clock.now = clock.now.AddDate(0, 0, 1)
-	appendTagged(t, store, "t") // 2026-12-06
-	clock.now = clock.now.AddDate(0, 0, 1)
-	appendTagged(t, store, "t") // 2026-12-07
+	appendTagged(t, store, "t") // 2026-12-05 11:20
+	clock.now = start.Add(6 * time.Hour)
+	appendTagged(t, store, "t") // 2026-12-05 17:20
+	clock.now = start.AddDate(0, 0, 1)
+	appendTagged(t, store, "t") // 2026-12-06 11:20
 
+	clock.now = start.AddDate(0, 0, 2)
 	page, seqs := querySeqs(t, store, 0, 10, "")
 	if !equalSeqs(seqs, []uint64{1, 2, 3}) || page.OldestSeq != 1 {
-		t.Fatalf("within retention: seqs=%v oldest=%d", seqs, page.OldestSeq)
+		t.Fatalf("at the retention boundary: seqs=%v oldest=%d", seqs, page.OldestSeq)
 	}
 
-	// On 2026-12-08 with two days of retention, 2026-12-05 is expired.
-	clock.now = clock.now.AddDate(0, 0, 1)
+	// One hour later the first row is past retention while its day file still holds row 2.
+	clock.now = start.AddDate(0, 0, 2).Add(time.Hour)
 	page, seqs = querySeqs(t, store, 0, 10, "")
-	if !equalSeqs(seqs, []uint64{2, 3}) || page.OldestSeq != 2 {
-		t.Fatalf("after expiry: seqs=%v oldest=%d", seqs, page.OldestSeq)
+	if !equalSeqs(seqs, []uint64{2, 3}) || page.OldestSeq != 2 || page.NextCursor != 3 {
+		t.Fatalf("after row 1 expired: seqs=%v oldest=%d next=%d", seqs, page.OldestSeq, page.NextCursor)
+	}
+
+	clock.now = start.AddDate(0, 0, 2).Add(7 * time.Hour)
+	page, seqs = querySeqs(t, store, 0, 10, "")
+	if !equalSeqs(seqs, []uint64{3}) || page.OldestSeq != 3 {
+		t.Fatalf("after the first day expired: seqs=%v oldest=%d", seqs, page.OldestSeq)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "requests-2026-12-05.jsonl")); !os.IsNotExist(err) {
 		t.Fatalf("expired day file still on disk: %v", err)
 	}
+	// A reader past the expired rows sees no change in its cursor.
+	if page, seqs = querySeqs(t, store, 2, 10, ""); !equalSeqs(seqs, []uint64{3}) || page.NextCursor != 3 {
+		t.Fatalf("after=2: seqs=%v next=%d", seqs, page.NextCursor)
+	}
+}
 
-	// A reader that already consumed seq 1 sees no gap; one that stopped at 0 still restarts at the oldest row.
-	if page, seqs = querySeqs(t, store, 1, 10, ""); !equalSeqs(seqs, []uint64{2, 3}) || page.NextCursor != 3 {
-		t.Fatalf("after=1: seqs=%v next=%d", seqs, page.NextCursor)
+func TestRetentionCutoffUsesCheckpoints(t *testing.T) {
+	clock := newTestClock()
+	start := clock.now
+	store := openTestStore(t, t.TempDir(), 1, clock)
+	const total = markInterval*2 + 10
+	for i := 0; i < total; i++ {
+		clock.now = start.Add(time.Duration(i) * time.Second)
+		appendTagged(t, store, "t")
+	}
+	// Expire the first markInterval+5 rows: the cutoff falls inside the second checkpoint span.
+	clock.now = start.AddDate(0, 0, 1).Add(time.Duration(markInterval+5) * time.Second)
+	page, seqs := querySeqs(t, store, 0, 1, "")
+	if want := uint64(markInterval + 6); page.OldestSeq != want || !equalSeqs(seqs, []uint64{want}) {
+		t.Fatalf("oldest = %d seqs = %v, want %d", page.OldestSeq, seqs, want)
 	}
 }
 
@@ -282,40 +340,51 @@ func TestEmptyLedgerPage(t *testing.T) {
 	}
 }
 
-func TestTornTailIsSkippedAndNotReused(t *testing.T) {
-	dir := t.TempDir()
-	clock := newTestClock()
-	store, err := Open(dir, 30, clock.Now)
-	if err != nil {
-		t.Fatal(err)
-	}
-	appendTagged(t, store, "t")
-	if errClose := store.Close(); errClose != nil {
-		t.Fatal(errClose)
-	}
-	path := filepath.Join(dir, "requests-2026-12-05.jsonl")
-	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err = file.WriteString(`{"seq":2,"tag":"t","star`); err != nil {
-		t.Fatal(err)
-	}
-	if err = file.Close(); err != nil {
-		t.Fatal(err)
-	}
+func TestTornTailIsTruncatedOnOpen(t *testing.T) {
+	for name, tail := range map[string]string{
+		"partial json":            `{"seq":2,"tag":"t","star`,
+		"complete row no newline": `{"seq":2,"request_id":null,"tag":"t","committed_ms":1}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			clock := newTestClock()
+			store, err := Open(dir, 30, clock.Now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			appendTagged(t, store, "t")
+			if errClose := store.Close(); errClose != nil {
+				t.Fatal(errClose)
+			}
+			path := filepath.Join(dir, "requests-2026-12-05.jsonl")
+			before, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(path, append(append([]byte(nil), before...), tail...), 0o600); err != nil {
+				t.Fatal(err)
+			}
 
-	reopened := openTestStore(t, dir, 30, clock)
-	if seq := appendTagged(t, reopened, "t"); seq != 2 {
-		t.Fatalf("seq after torn tail = %d, want 2", seq)
-	}
-	_, seqs := querySeqs(t, reopened, 0, 10, "")
-	if !equalSeqs(seqs, []uint64{1, 2}) {
-		t.Fatalf("seqs = %v, want [1 2]", seqs)
+			reopened := openTestStore(t, dir, 30, clock)
+			after, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != string(before) {
+				t.Fatalf("torn tail kept: %q", after[len(before):])
+			}
+			next := appendTagged(t, reopened, "t")
+			if _, seqs := querySeqs(t, reopened, 0, 10, ""); !equalSeqs(seqs, []uint64{1, next}) || next <= 2 {
+				t.Fatalf("seqs = %v", seqs)
+			}
+		})
 	}
 }
 
 func TestSecondWriterIsRefused(t *testing.T) {
+	if !lockSupported {
+		t.Skip("no file lock on this platform")
+	}
 	dir := t.TempDir()
 	clock := newTestClock()
 	openTestStore(t, dir, 30, clock)

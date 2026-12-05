@@ -13,8 +13,8 @@ func TestRequestLedgerConfigV8Path(t *testing.T) {
 	}{
 		"default": {"config-version: 8\nport: 8317\n", RequestLedgerConfig{RetentionDays: 30}},
 		"enabled": {
-			"config-version: 8\nport: 8317\nobservability:\n  usage:\n    request-ledger:\n      enabled: true\n      retention-days: 7\n      dir: /tmp/ledger\n",
-			RequestLedgerConfig{Enabled: true, RetentionDays: 7, Dir: "/tmp/ledger"},
+			"config-version: 8\nport: 8317\nobservability:\n  usage:\n    request-ledger:\n      enabled: true\n      retention-days: 7\n",
+			RequestLedgerConfig{Enabled: true, RetentionDays: 7},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

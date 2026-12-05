@@ -441,6 +441,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 					reporter.StartResponseTTFT()
 				}
+				// One socket carries several responses, so each reporter takes the id of
+				// its own response.created frame, which reaches the client unchanged.
+				reporter.SetResponseID(responseID)
 				firstResponse = false
 				responseActive = true
 				outputItems = make(map[int64][]byte)
