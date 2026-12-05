@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/tidwall/sjson"
 )
@@ -64,6 +65,8 @@ func (m *Manager) executeHome(ctx context.Context, providers []string, req clipr
 }
 
 func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, countTokens bool, maxRetryCredentials int, homeRetryLimit *int, retryRounds ...int) (cliproxyexecutor.Response, error) {
+	ctx, endAttempts := responseid.WithAttempts(ctx)
+	defer endAttempts()
 	retryRound := 0
 	if len(retryRounds) > 0 {
 		retryRound = retryRounds[0]
@@ -258,12 +261,14 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 			result := Result{AuthID: preparedAuth.ID, Provider: selection.Provider, Model: resultModel, RouteModel: routeModel, Success: errExecute == nil, Options: execOpts}
 			if errExecute == nil {
 				m.reportHomeResult(execCtx, result, preparedAuth)
-				releaseAttempt()
 				attemptAliasResult := resolveAttemptAliasResult(routing, preparedAuth, routeModel, upstreamModel, aliasResult)
 				rewriteForceMappedResponse(&response, attemptAliasResult)
+				// Deliver before release: releasing cancels the attempt context, which
+				// would end the capture before it saw the body.
 				if !countTokens {
 					deliverResponse(execCtx, execOpts, response)
 				}
+				releaseAttempt()
 				if !m.retainHomeWebsocketSelection(ctx, opts, routeModel, selection) {
 					selection.End("completed")
 				}

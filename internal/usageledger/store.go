@@ -24,8 +24,8 @@ const (
 	// DefaultRetentionDays applies when retention-days is unset or not positive.
 	DefaultRetentionDays = 30
 
-	// The metadata and lock names avoid .json: auth stores walk the auth directory
-	// for *.json files, and the default ledger directory lives inside it.
+	// The metadata and lock names avoid .json so a ledger placed under an auth
+	// directory is never read as credentials by stores that walk it for *.json.
 	metaFileName = "ledger.meta"
 	lockFileName = "ledger.lock"
 	filePrefix   = "requests-"
@@ -59,10 +59,10 @@ type Store struct {
 	lastCommit    int64
 	files         []*dayFile
 	active        *os.File
-	// unsynced reports appends not yet synced; reads sync them first.
-	unsynced bool
-	lock     *os.File
-	closed   bool
+	// stopPrune ends the background retention loop.
+	stopPrune chan struct{}
+	lock      *os.File
+	closed    bool
 }
 
 type ledgerMeta struct {
@@ -111,12 +111,13 @@ func Open(dir string, retentionDays int, now func() time.Time) (*Store, error) {
 	if errLock != nil {
 		return nil, errLock
 	}
-	s := &Store{dir: dir, now: now, lock: lock}
+	s := &Store{dir: dir, now: now, lock: lock, stopPrune: make(chan struct{})}
 	s.SetRetentionDays(retentionDays)
 	if errLoad := s.load(); errLoad != nil {
 		s.releaseLock()
 		return nil, errLoad
 	}
+	go s.pruneLoop()
 	return s, nil
 }
 
@@ -174,9 +175,9 @@ func (s *Store) SetRetentionDays(days int) {
 	s.mu.Unlock()
 }
 
-// AppendRecord commits one usage record as the next row and returns its seq.
-// A failed write still consumes its seq, so a partial line can never collide with
-// a later row.
+// AppendRecord durably commits one usage record as the next row and returns its
+// seq. A failed write still consumes its seq, so a partial line can never collide
+// with a later row.
 func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -208,6 +209,10 @@ func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	if errWrite == nil && n < len(line) {
 		errWrite = io.ErrShortWrite
 	}
+	if errWrite == nil {
+		// A row is durable before it is indexed, so every row a read returns survives a crash.
+		errWrite = s.active.Sync()
+	}
 	if errWrite != nil {
 		if n > 0 {
 			s.discardTail(file, offset, n)
@@ -221,7 +226,6 @@ func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	}
 	file.addRow(row.Seq, committedMs, offset)
 	s.lastCommit = committedMs
-	s.unsynced = true
 	return row.Seq, nil
 }
 
@@ -254,13 +258,14 @@ func (s *Store) reserveSeq() error {
 
 // Query returns rows with seq > after in ascending order, scanning at most limit
 // retained rows and keeping those whose tag starts with tagPrefix. Reading never
-// removes rows, and only rows already synced to disk are returned. Files are read
-// from a snapshot taken under the lock, so appends are not held up by the scan.
+// removes rows. Files are read from a snapshot taken under the lock, so appends
+// are not held up by the scan.
 func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	files, cutoff, page, errSnapshot := s.snapshot(after)
 	if errSnapshot != nil {
 		return Page{}, errSnapshot
 	}
+	defer closeSnapshot(files)
 	oldest, errOldest := oldestRetained(files, cutoff)
 	if errOldest != nil {
 		return Page{}, errOldest
@@ -282,7 +287,7 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 		if file.rows == 0 || file.lastSeq < start {
 			continue
 		}
-		done, errScan := file.scan(file.offsetForSeq(start), func(row storedRow) bool {
+		done, errScan := file.scan(file.handle, file.offsetForSeq(start), func(row storedRow) bool {
 			if row.Seq < start {
 				return true
 			}
@@ -307,26 +312,34 @@ func (s *Store) Query(after uint64, limit int, tagPrefix string) (Page, error) {
 	return page, nil
 }
 
-// snapshot syncs pending appends, prunes, and copies the file index. Copies stay
-// valid without the lock: files only grow past the copied sizes, and a file pruned
-// meanwhile reads as empty.
-func (s *Store) snapshot(after uint64) ([]dayFile, int64, Page, error) {
+// snapshotFile is a copy of a file's index with a handle opened under the lock.
+// The copy stays valid without the lock because files only grow past the copied
+// size, and the open handle keeps a file that is pruned meanwhile readable.
+type snapshotFile struct {
+	dayFile
+	handle *os.File
+}
+
+// snapshot prunes, copies the file index and opens every file with rows.
+func (s *Store) snapshot(after uint64) ([]snapshotFile, int64, Page, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, 0, Page{}, errClosed
 	}
-	if s.unsynced && s.active != nil {
-		if errSync := s.active.Sync(); errSync != nil {
-			return nil, 0, Page{}, fmt.Errorf("usage ledger: sync before read: %w", errSync)
-		}
-		s.unsynced = false
-	}
 	now := s.now()
 	s.prune(now)
-	files := make([]dayFile, len(s.files))
-	for i, file := range s.files {
-		files[i] = *file
+	files := make([]snapshotFile, 0, len(s.files))
+	for _, file := range s.files {
+		if file.rows == 0 {
+			continue
+		}
+		handle, errOpen := os.Open(file.path)
+		if errOpen != nil {
+			closeSnapshot(files)
+			return nil, 0, Page{}, fmt.Errorf("usage ledger: open %s: %w", file.path, errOpen)
+		}
+		files = append(files, snapshotFile{dayFile: *file, handle: handle})
 	}
 	page := Page{
 		LedgerID:   s.meta.LedgerID,
@@ -337,15 +350,23 @@ func (s *Store) snapshot(after uint64) ([]dayFile, int64, Page, error) {
 	return files, s.cutoff(now), page, nil
 }
 
+func closeSnapshot(files []snapshotFile) {
+	for _, file := range files {
+		if errClose := file.handle.Close(); errClose != nil {
+			log.WithError(errClose).Warnf("usage ledger: close %s", file.path)
+		}
+	}
+}
+
 // oldestRetained returns the seq of the first row committed at or after cutoff,
 // or 0 when no row is retained. It does not rely on prune having succeeded.
-func oldestRetained(files []dayFile, cutoff int64) (uint64, error) {
+func oldestRetained(files []snapshotFile, cutoff int64) (uint64, error) {
 	for _, file := range files {
-		if file.rows == 0 || file.lastCommit < cutoff {
+		if file.lastCommit < cutoff {
 			continue
 		}
 		var oldest uint64
-		if _, errScan := file.scan(file.offsetForCommit(cutoff), func(row storedRow) bool {
+		if _, errScan := file.scan(file.handle, file.offsetForCommit(cutoff), func(row storedRow) bool {
 			if row.CommittedMs < cutoff {
 				return true
 			}
@@ -366,9 +387,31 @@ func (s *Store) Close() error {
 		return nil
 	}
 	s.closed = true
+	close(s.stopPrune)
 	errClose := s.closeActive()
 	s.releaseLock()
 	return errClose
+}
+
+// pruneInterval is how often retention runs on an instance with no reads or writes.
+const pruneInterval = time.Hour
+
+// pruneLoop deletes expired day files even when nothing reads or writes the ledger.
+func (s *Store) pruneLoop() {
+	ticker := time.NewTicker(pruneInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.stopPrune:
+			return
+		case <-ticker.C:
+			s.mu.Lock()
+			if !s.closed {
+				s.prune(s.now())
+			}
+			s.mu.Unlock()
+		}
+	}
 }
 
 func (s *Store) releaseLock() {
@@ -387,7 +430,6 @@ func (s *Store) closeActive() error {
 	}
 	file := s.active
 	s.active = nil
-	s.unsynced = false
 	errSync := file.Sync()
 	if errClose := file.Close(); errClose != nil {
 		return errClose
@@ -622,20 +664,8 @@ func (f *dayFile) markOffset(i int) int64 {
 
 // scan decodes rows from offset in seq order until visit returns false (done=true)
 // or the indexed end of the file is reached.
-func (f *dayFile) scan(offset int64, visit func(storedRow) bool) (done bool, err error) {
-	handle, errOpen := os.Open(f.path)
-	if errors.Is(errOpen, os.ErrNotExist) {
-		return false, nil
-	}
-	if errOpen != nil {
-		return false, fmt.Errorf("usage ledger: open %s: %w", f.path, errOpen)
-	}
-	defer func() {
-		if errClose := handle.Close(); errClose != nil {
-			log.WithError(errClose).Warnf("usage ledger: close %s", f.path)
-		}
-	}()
-	reader := bufio.NewReader(io.NewSectionReader(handle, offset, f.size-offset))
+func (f *dayFile) scan(r io.ReaderAt, offset int64, visit func(storedRow) bool) (done bool, err error) {
+	reader := bufio.NewReader(io.NewSectionReader(r, offset, f.size-offset))
 	var previous uint64
 	for {
 		line, errLine := reader.ReadBytes('\n')

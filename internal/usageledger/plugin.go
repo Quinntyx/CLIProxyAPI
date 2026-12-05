@@ -2,6 +2,7 @@ package usageledger
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,6 +38,8 @@ var (
 
 // dropLogInterval limits how often a persistent append failure is logged.
 const dropLogInterval = time.Minute
+
+var errUnavailable = errors.New("usage ledger: store unavailable")
 
 // Configure applies the request-ledger settings, opening, reopening or closing the
 // store as needed. It is safe to call on every config reload.
@@ -118,14 +121,17 @@ func resolveDir() (string, error) {
 	return filepath.Join(base, "cli-proxy-api", "usage-ledger"), nil
 }
 
-// userStateDir follows the XDG base directory spec on Unix and uses the user
-// configuration directory elsewhere.
+// userStateDir follows the XDG base directory spec on Unix, uses %LocalAppData%
+// on Windows and the user configuration directory on macOS.
 func userStateDir() (string, error) {
 	if dir := os.Getenv("XDG_STATE_HOME"); filepath.IsAbs(dir) {
 		return dir, nil
 	}
 	switch runtime.GOOS {
-	case "windows", "darwin", "ios", "plan9":
+	case "windows":
+		// %LocalAppData%: machine-local, unlike the roaming configuration directory.
+		return os.UserCacheDir()
+	case "darwin", "ios", "plan9":
 		return os.UserConfigDir()
 	}
 	home, errHome := os.UserHomeDir()
@@ -149,21 +155,15 @@ func (ledgerPlugin) HandleUsage(ctx context.Context, record coreusage.Record) {
 	if !coreusage.ValidAttributionValue(record.ParentAgentID) {
 		record.ParentAgentID = ""
 	}
-	if record.ResponseID != "" {
-		appendRecord(record)
-		return
+	if responseid.Aborted(ctx) && !record.Failed {
+		// The client left before the response finished; usage accounting keeps its
+		// own classification, but the ledger reports the attempt as aborted.
+		record.Failed = true
+		record.Fail = coreusage.Failure{}
 	}
-	// The record was published before its attempt delivered an id, so it is
-	// appended when the attempt ends, with the id the client received or none.
-	responseid.AfterFinal(ctx, func(id string) {
-		record.ResponseID = id
-		appendRecord(record)
-	})
-}
-
-func appendRecord(record coreusage.Record) {
 	current, _ := Current()
 	if current == nil {
+		logDroppedRecord(errUnavailable)
 		return
 	}
 	if _, errAppend := current.AppendRecord(record); errAppend != nil {

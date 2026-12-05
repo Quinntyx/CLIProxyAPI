@@ -49,6 +49,14 @@ func (u *ledgerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	body, _ := io.ReadAll(r.Body)
 	stream := strings.Contains(string(body), `"stream":true`)
 	switch {
+	case strings.HasSuffix(r.URL.Path, "/messages") && stream && strings.Contains(string(body), "hold-open"):
+		// Deliver message_start, then stall until the proxy gives up on the request.
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_e2e_hold\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""+ledgerTestClaudeModel+"\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n")
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		<-r.Context().Done()
 	case strings.HasSuffix(r.URL.Path, "/messages") && stream && strings.Contains(string(body), "split-data"):
 		// SSE allows one event's data over several lines; the client joins them.
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -528,5 +536,45 @@ func TestCodexBootstrapFailoverRowsUseDeliveredIDs(t *testing.T) {
 	}
 	if delivered.Failed || delivered.ResponseID == nil || *delivered.ResponseID != "resp_e2e" {
 		t.Fatalf("delivered attempt row: failed=%t response_id=%v", delivered.Failed, delivered.ResponseID)
+	}
+}
+
+// A client that disconnects mid-stream leaves an aborted attempt: its row keeps the
+// id the client received and reports the attempt as failed.
+func TestClientDisconnectRecordsAbortedAttempt(t *testing.T) {
+	proxy, _ := newLedgerTestServer(t, true)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	body := fmt.Sprintf(`{"model":%q,"max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hold-open"}]}`, ledgerTestClaudeModel)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, proxy.URL+"/v1/messages", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer client-key")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Usage-Tag", ledgerTestTag)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	received := make([]byte, 0, 512)
+	buf := make([]byte, 512)
+	for !strings.Contains(string(received), "msg_e2e_hold") {
+		n, errRead := resp.Body.Read(buf)
+		received = append(received, buf[:n]...)
+		if errRead != nil {
+			t.Fatalf("stream ended before message_start: %v %s", errRead, received)
+		}
+	}
+	cancel()
+	_ = resp.Body.Close()
+
+	page := waitForLedgerRows(t, proxy, 1)
+	if len(page.Requests) != 1 {
+		t.Fatalf("ledger rows = %d, want 1", len(page.Requests))
+	}
+	row := page.Requests[0]
+	if !row.Failed || row.ResponseID == nil || *row.ResponseID != "msg_e2e_hold" {
+		t.Fatalf("row failed=%t response_id=%v, want an aborted row with msg_e2e_hold", row.Failed, row.ResponseID)
 	}
 }

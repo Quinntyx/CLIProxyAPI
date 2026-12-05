@@ -27,7 +27,10 @@ import (
 
 func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
-	ctx = responseid.WithCapture(ctx)
+	// Only tagged requests feed the request ledger, which is what needs the id.
+	if coreusage.AttributionFromContext(ctx).Tag != "" {
+		ctx = responseid.WithCapture(ctx)
+	}
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 }
 
@@ -490,6 +493,8 @@ func executorForAuth(executor ProviderExecutor, auth *Auth) ProviderExecutor {
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
+	ctx, endAttempts := responseid.WithAttempts(ctx)
+	defer endAttempts()
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
 	}

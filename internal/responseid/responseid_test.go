@@ -44,6 +44,8 @@ func TestDeliveredFormats(t *testing.T) {
 			"event: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_split\"}}\n\n", "msg_split"},
 		{"crlf sse", "openai",
 			"data: {\"id\":\"chatcmpl-crlf\",\"object\":\"chat.completion.chunk\"}\r\n\r\n", "chatcmpl-crlf"},
+		{"responses completed without object", "openai-response",
+			"data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_done\",\"status\":\"completed\"}}\n\n", "resp_done"},
 		{"sse event without trailing blank line", "claude",
 			"data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_tail\"}}", "msg_tail"},
 	}
@@ -147,5 +149,55 @@ func TestIgnoredCaptureDeliversNothing(t *testing.T) {
 	Finish(ctx)
 	if got := Current(ctx); got != "" {
 		t.Fatalf("ignored capture id = %q", got)
+	}
+}
+
+func TestSplitInsideFieldNameOrJSON(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "claude", []byte("event: message_start\nda"))
+	Deliver(ctx, "claude", []byte("ta: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_field\"}}\n\n"))
+	if got := Current(ctx); got != "msg_field" {
+		t.Fatalf("field split: id = %q", got)
+	}
+
+	ctx = WithCapture(context.Background())
+	Deliver(ctx, "openai", []byte(`{"id":"chatcmpl-sp`))
+	Deliver(ctx, "openai", []byte(`lit","object":"chat.completion"}`))
+	if got := Current(ctx); got != "chatcmpl-split" {
+		t.Fatalf("json split: id = %q", got)
+	}
+}
+
+func TestAttemptGroupEndsAllButHandedOffCaptures(t *testing.T) {
+	ctx, end := WithAttempts(context.Background())
+	failed := WithCapture(ctx)
+	streamed := WithCapture(context.WithoutCancel(ctx))
+	Handoff(streamed)
+	results := make(chan string, 2)
+	AfterFinal(failed, func(id string) { results <- "failed:" + id })
+	AfterFinal(streamed, func(id string) { results <- "streamed:" + id })
+	end()
+	if got := <-results; got != "failed:" {
+		t.Fatalf("first release = %q", got)
+	}
+	select {
+	case got := <-results:
+		t.Fatalf("handed-off capture ended with the call: %q", got)
+	default:
+	}
+	Finish(streamed)
+	if got := <-results; got != "streamed:" {
+		t.Fatalf("handed-off release = %q", got)
+	}
+}
+
+func TestAbort(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	if Aborted(ctx) {
+		t.Fatal("fresh capture reports aborted")
+	}
+	Abort(ctx)
+	if !Aborted(ctx) || Aborted(context.Background()) {
+		t.Fatal("abort not recorded per attempt")
 	}
 }

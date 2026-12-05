@@ -480,3 +480,22 @@ func TestConcurrentAppendsAndReads(t *testing.T) {
 	}
 	<-done
 }
+
+// A query's snapshot keeps reading a file that a concurrent prune deletes, so a
+// page never contradicts its own oldest_seq.
+func TestSnapshotSurvivesConcurrentPrune(t *testing.T) {
+	dir := t.TempDir()
+	store := openTestStore(t, dir, 30, newTestClock())
+	appendTagged(t, store, "t")
+	files, cutoff, _, err := store.snapshot(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSnapshot(files)
+	if err = os.Remove(filepath.Join(dir, "requests-2026-12-05.jsonl")); err != nil {
+		t.Skipf("platform cannot delete an open file: %v", err)
+	}
+	if oldest, errOldest := oldestRetained(files, cutoff); errOldest != nil || oldest != 1 {
+		t.Fatalf("oldest = %d, %v", oldest, errOldest)
+	}
+}

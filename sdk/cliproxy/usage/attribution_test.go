@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 )
 
 func TestValidAttributionValue(t *testing.T) {
@@ -80,5 +82,30 @@ func TestPublishFillsAttributionFromContext(t *testing.T) {
 		case <-time.After(5 * time.Second):
 			t.Fatal("record not delivered")
 		}
+	}
+}
+
+func TestPublishHoldsRecordsUntilTheAttemptEnds(t *testing.T) {
+	manager := NewManager(1)
+	captured := make(capturePlugin, 2)
+	manager.Register(captured)
+	t.Cleanup(manager.Stop)
+
+	attempt := responseid.WithCapture(context.Background())
+	manager.Publish(attempt, Record{Model: "held"})
+	select {
+	case got := <-captured:
+		t.Fatalf("record delivered before its attempt ended: %+v", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+	responseid.Deliver(attempt, "claude", []byte(`{"id":"msg_held","type":"message"}`))
+	responseid.Finish(attempt)
+	select {
+	case got := <-captured:
+		if got.ResponseID != "msg_held" {
+			t.Fatalf("held record response id = %q", got.ResponseID)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("held record not delivered")
 	}
 }

@@ -6,6 +6,7 @@ package responseid
 import (
 	"bytes"
 	"context"
+	"strings"
 	"sync"
 
 	"github.com/tidwall/gjson"
@@ -28,6 +29,14 @@ const (
 
 type contextKey struct{}
 
+type groupKey struct{}
+
+// group collects the captures started during one conductor call.
+type group struct {
+	mu       sync.Mutex
+	captures []*capture
+}
+
 // capture holds one attempt's state. The id is searched until found; the capture
 // becomes final when the attempt ends, and only then are waiters told the id.
 type capture struct {
@@ -38,7 +47,10 @@ type capture struct {
 	searched bool
 	final    bool
 	ignored  bool
-	waiters  []func(string)
+	aborted  bool
+	// handedOff marks a capture whose stream outlives the call that started it.
+	handedOff bool
+	waiters   []func(string)
 }
 
 // WithCapture starts capturing one upstream attempt. A capture already in ctx
@@ -50,9 +62,46 @@ func WithCapture(ctx context.Context) context.Context {
 	}
 	Finish(ctx)
 	c := &capture{}
+	if g, _ := ctx.Value(groupKey{}).(*group); g != nil {
+		g.mu.Lock()
+		g.captures = append(g.captures, c)
+		g.mu.Unlock()
+	}
 	ctx = context.WithValue(ctx, contextKey{}, c)
 	context.AfterFunc(ctx, c.finish)
 	return ctx
+}
+
+// WithAttempts scopes the captures started under ctx to one call; the returned
+// function ends each of them except a capture handed off to a stream.
+func WithAttempts(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	g := &group{}
+	return context.WithValue(ctx, groupKey{}, g), func() {
+		g.mu.Lock()
+		captures := g.captures
+		g.captures = nil
+		g.mu.Unlock()
+		for _, c := range captures {
+			c.mu.Lock()
+			owned := c.handedOff
+			c.mu.Unlock()
+			if !owned {
+				c.finish()
+			}
+		}
+	}
+}
+
+// Handoff transfers the attempt's capture to a stream that finishes it.
+func Handoff(ctx context.Context) {
+	if c := from(ctx); c != nil {
+		c.mu.Lock()
+		c.handedOff = true
+		c.mu.Unlock()
+	}
 }
 
 // Deliver records output sent to the client in the given response format.
@@ -67,6 +116,26 @@ func Finish(ctx context.Context) {
 	if c := from(ctx); c != nil {
 		c.finish()
 	}
+}
+
+// Abort marks an attempt whose client stopped receiving before the response ended.
+func Abort(ctx context.Context) {
+	if c := from(ctx); c != nil {
+		c.mu.Lock()
+		c.aborted = true
+		c.mu.Unlock()
+	}
+}
+
+// Aborted reports whether Abort was called for the attempt.
+func Aborted(ctx context.Context) bool {
+	c := from(ctx)
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.aborted
 }
 
 // Ignore stops capturing for an attempt that carries several responses, whose
@@ -125,9 +194,7 @@ func (c *capture) deliver(format string, payload []byte) {
 		return
 	}
 	c.format = format
-	// A held remainder without data is a field line such as "event: x" sent as its
-	// own chunk; a held data line is a fragment the next chunk continues.
-	if len(c.pending) > 0 && !bytes.HasSuffix(c.pending, []byte("\n")) && !bytes.Contains(c.pending, []byte("data:")) {
+	if completeFieldLine(c.pending) {
 		c.pending = append(c.pending, '\n')
 	}
 	c.pending = append(c.pending, bytes.ReplaceAll(payload, []byte("\r"), nil)...)
@@ -198,6 +265,23 @@ func (c *capture) scan(atEnd bool) {
 	}
 }
 
+// completeFieldLine reports whether held bytes end in an SSE field line other
+// than data, such as "event: x" sent as its own chunk without a newline. Anything
+// else held (a data line, a partial field name, a JSON fragment) is continued by
+// the next chunk as is.
+func completeFieldLine(pending []byte) bool {
+	if len(pending) == 0 || bytes.HasSuffix(pending, []byte("\n")) || bytes.HasPrefix(bytes.TrimLeft(pending, " \t\n"), []byte("{")) {
+		return false
+	}
+	line := pending[bytes.LastIndexByte(pending, '\n')+1:]
+	for _, field := range []string{"event:", "id:", "retry:", ":"} {
+		if bytes.HasPrefix(line, []byte(field)) {
+			return true
+		}
+	}
+	return false
+}
+
 func supported(format string) bool {
 	switch format {
 	case formatClaude, formatOpenAI, formatOpenAIResponses:
@@ -234,9 +318,10 @@ func idFromJSON(format string, data []byte) string {
 			id = gjson.GetBytes(data, "id")
 		}
 	case formatOpenAIResponses:
+		// A response body, or any response.* event, which embeds the response object.
 		if gjson.GetBytes(data, "object").String() == "response" {
 			id = gjson.GetBytes(data, "id")
-		} else if gjson.GetBytes(data, "response.object").String() == "response" || gjson.GetBytes(data, "type").String() == "response.created" {
+		} else if strings.HasPrefix(gjson.GetBytes(data, "type").String(), "response.") {
 			id = gjson.GetBytes(data, "response.id")
 		}
 	case formatOpenAI:

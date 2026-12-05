@@ -55,9 +55,8 @@ type Record struct {
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
 	// ResponseID is the response id as delivered to the client, empty when it
-	// could not be observed reliably on the serving path. Publish fills it with the
-	// id delivered so far when unset; a record published before its attempt's id was
-	// delivered gets the final id through responseid.AfterFinal.
+	// could not be observed reliably on the serving path. When unset, Publish fills
+	// it once the record's attempt ends; until then the record is held.
 	ResponseID string
 	// UsageTag is the validated X-Usage-Tag of the inbound request.
 	UsageTag string
@@ -416,15 +415,25 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 			record.TraceID = trID
 		}
 	}
-	if record.ResponseID == "" {
-		record.ResponseID = responseid.Current(ctx)
-	}
 	if record.UsageTag == "" && record.AgentID == "" && record.ParentAgentID == "" {
 		attribution := AttributionFromContext(ctx)
 		record.UsageTag = attribution.Tag
 		record.AgentID = attribution.AgentID
 		record.ParentAgentID = attribution.ParentAgentID
 	}
+	if record.ResponseID != "" {
+		m.enqueue(ctx, record)
+		return
+	}
+	// A record published while its attempt is still delivering output is held
+	// until the attempt ends, so every plugin sees the id the client received.
+	responseid.AfterFinal(ctx, func(id string) {
+		record.ResponseID = id
+		m.enqueue(ctx, record)
+	})
+}
+
+func (m *Manager) enqueue(ctx context.Context, record Record) {
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())
 	m.mu.Lock()

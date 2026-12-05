@@ -530,6 +530,8 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					eventPrepared, pending = pending[0], pending[1:]
 					eventReporter = helps.NewExecutorUsageReporter(ctx, e, req.Model, auth)
 					eventReporter.SetTranslatedReasoningEffort(eventPrepared.clientBody, eventPrepared.to.String())
+					// The forwarded failure frame names the rejected response, if any.
+					eventReporter.SetResponseID(failedID)
 				} else if !ambiguous {
 					responseActive = false
 					automaticActive = false
