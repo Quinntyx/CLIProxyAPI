@@ -12,10 +12,10 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -100,7 +100,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// request may retry on another credential using the same input channel.
 	inputReady := make(chan struct{})
 	writerDone := make(chan struct{})
-	var pendingCreates [][]byte
+	var pendingCreates []cliproxyexecutor.WebsocketInput
 	readyForCreate := func() bool {
 		metadataMu.Lock()
 		defer metadataMu.Unlock()
@@ -137,7 +137,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 		}
-		processCreatePayload := func(payload []byte) bool {
+		processCreatePayload := func(payload []byte, turn *cliproxyexecutor.WebsocketTurn) bool {
 			metadataMu.Lock()
 			isAppend := gjson.GetBytes(payload, "type").String() == "response.append"
 			prevID := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
@@ -153,15 +153,18 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				return true
 			}
-			// Each turn carries its own tier: a "<model>:fast" slug on the
-			// session model, or the frame's service_tier/speed fields.
+			// The gateway resolved this frame's own model and tier. A tier that
+			// dispatches to another route target cannot use this connection.
+			if turn != nil && turn.Reroute {
+				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
+				return false
+			}
 			model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-			turnTier := servicetier.FromBody(payload)
-			if base, slugTier := servicetier.SplitModel(model); slugTier != "" && base == req.Model {
-				model, turnTier = base, slugTier
+			if turn != nil && turn.Model != "" && turn.Model != model {
+				model = turn.Model
 				payload, _ = sjson.SetBytes(payload, "model", model)
 			}
-			if model != "" && model != req.Model && model != gjson.GetBytes(initial.originalPayload, "model").String() {
+			if model != "" && model != req.Model && model != initial.requestedModel && model != gjson.GetBytes(initial.originalPayload, "model").String() {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
 			}
@@ -200,7 +203,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextReq, nextOpts := req, opts
 			nextReq.Payload = payload
 			nextOpts.OriginalRequest = payload
-			nextOpts.Metadata = helps.WithSpeedTier(opts.Metadata, turnTier)
+			if turn != nil {
+				nextOpts.Metadata = helps.WithWebsocketTurn(opts.Metadata, turn)
+			}
 			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts)
 			if errPrepare != nil {
 				fail(errPrepare)
@@ -240,7 +245,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			for len(pendingCreates) > 0 && readyForCreate() {
 				item := pendingCreates[0]
 				pendingCreates = pendingCreates[1:]
-				if !processCreatePayload(item) {
+				if !processCreatePayload(item.Payload, item.Turn) {
 					return false
 				}
 			}
@@ -328,7 +333,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 
 				case "response.create", "response.append":
 					if len(pendingCreates) == 0 && readyForCreate() {
-						if !processCreatePayload(payload) {
+						if !processCreatePayload(payload, message.Turn) {
 							return
 						}
 					} else {
@@ -336,7 +341,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							fail(fmt.Errorf("too many outstanding response.create requests"))
 							return
 						}
-						pendingCreates = append(pendingCreates, payload)
+						pendingCreates = append(pendingCreates, cliproxyexecutor.WebsocketInput{Payload: payload, Turn: message.Turn})
 					}
 					continue
 
@@ -446,7 +451,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !firstResponse {
-					reporter = helps.NewExecutorUsageReporter(ctx, e, req.Model, auth)
+					reporterCtx := ctx
+					if current.serviceTier != "" {
+						reporterCtx = coreusage.WithServiceTier(ctx, current.serviceTier)
+					}
+					reporter = helps.NewExecutorUsageReporter(reporterCtx, e, req.Model, auth)
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 					reporter.StartResponseTTFT()
 				}

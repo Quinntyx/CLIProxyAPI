@@ -685,7 +685,12 @@ func applyCodexClientModelMetadata(entry map[string]any, id string, model map[st
 	if optimizeMultiAgentV2 {
 		entry["multi_agent_version"] = "v2"
 	}
+	// A route alias paired with a ":fast" route lists that tier; Codex sends its
+	// id as service_tier, which routing reads as the tier.
 	entry["service_tiers"] = []any{}
+	if tiers, ok := model["service_tiers"].([]any); ok && len(tiers) > 0 {
+		entry["service_tiers"] = cloneCodexClientModelValue(tiers)
+	}
 	nullCodexClientRequiredOptions(entry)
 
 	if contextWindow > 0 {

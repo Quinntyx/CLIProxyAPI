@@ -15,18 +15,24 @@ import (
 	"github.com/tidwall/gjson"
 )
 
-// Each create on a duplex session carries its own tier: turning Fast off
-// leaves the first turn's tier behind, and a "<model>:fast" slug turns it on.
+// Each create on a duplex session carries the tier the gateway resolved for
+// it: turning Fast off leaves the first turn's tier behind, a "<model>:fast"
+// slug turns it on, a tier routed elsewhere asks for replay, and an
+// unresolved frame (Home mode) goes out as sent.
 func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 	cases := []struct {
-		name      string
-		firstTier string
-		second    string
-		wantModel string
-		wantTier  string
+		name       string
+		firstTier  string
+		second     string
+		turn       *core.WebsocketTurn
+		wantModel  string
+		wantTier   string
+		wantReplay bool
 	}{
-		{name: "fast off", firstTier: "fast", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"default","input":[{"role":"user","content":"turn 2"}]}`, wantModel: "gpt-6-astra", wantTier: "default"},
-		{name: "slug on", second: `{"type":"response.create","model":"gpt-6-astra:fast","input":[{"role":"user","content":"turn 2"}]}`, wantModel: "gpt-6-astra", wantTier: "priority"},
+		{name: "fast off", firstTier: "fast", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"default","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", ServiceTier: "default"}, wantModel: "gpt-6-astra", wantTier: "default"},
+		{name: "slug on", second: `{"type":"response.create","model":"gpt-6-astra:fast","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", SpeedTier: "fast", ServiceTier: "fast"}, wantModel: "gpt-6-astra", wantTier: "priority"},
+		{name: "home passthrough", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"ultrafast","input":[{"role":"user","content":"turn 2"}]}`, wantModel: "gpt-6-astra", wantTier: "ultrafast"},
+		{name: "tier routed elsewhere", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"fast","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", SpeedTier: "fast", Reroute: true}, wantReplay: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -49,7 +55,9 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp-1","output":[]}}`))
 				_, second, err := conn.ReadMessage()
 				if err != nil {
-					t.Errorf("read second create: %v", err)
+					if !tc.wantReplay {
+						t.Errorf("read second create: %v", err)
+					}
 					return
 				}
 				secondFrame <- second
@@ -75,8 +83,14 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			replayed := false
 			for chunk := range result.Chunks {
 				if chunk.Err != nil {
+					if tc.wantReplay {
+						replayed = true
+						cancel()
+						break
+					}
 					t.Fatal(chunk.Err)
 				}
 				id := gjson.GetBytes(chunk.Payload, "response.id").String()
@@ -84,12 +98,23 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 					continue
 				}
 				if id == "resp-1" {
-					input <- core.WebsocketInput{Payload: []byte(tc.second)}
+					input <- core.WebsocketInput{Payload: []byte(tc.second), Turn: tc.turn}
 				}
 				if id == "resp-2" {
 					cancel()
 					break
 				}
+			}
+			if tc.wantReplay {
+				if !replayed {
+					t.Fatal("tier routed elsewhere did not ask for replay")
+				}
+				select {
+				case second := <-secondFrame:
+					t.Fatalf("rerouted turn reached the open connection: %s", second)
+				case <-time.After(200 * time.Millisecond):
+				}
+				return
 			}
 			select {
 			case second := <-secondFrame:

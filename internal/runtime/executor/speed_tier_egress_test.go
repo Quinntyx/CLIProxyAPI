@@ -172,3 +172,46 @@ func TestClaudeCountTokensDropsSpeedTier(t *testing.T) {
 		t.Fatalf("count body = %s, want no speed", body)
 	}
 }
+
+// On a Claude model outside Anthropic's fast-mode list, a speed field the
+// client sent itself passes through for the upstream to judge, while a
+// service_tier Anthropic does not accept is always removed.
+func TestClaudeExecutorKeepsClientSpeedAndDropsForeignServiceTier(t *testing.T) {
+	cases := []struct {
+		name      string
+		tier      string
+		payload   string
+		wantSpeed bool
+	}{
+		{name: "client speed on unlisted model", tier: "fast", payload: `{"model":"claude-new-model","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"hi"}]}`, wantSpeed: true},
+		{name: "flex without a tier", payload: `{"model":"claude-new-model","max_tokens":16,"service_tier":"flex","messages":[{"role":"user","content":"hi"}]}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body []byte
+			transport := roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				body, _ = io.ReadAll(req.Body)
+				return &http.Response{
+					StatusCode: http.StatusBadRequest,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader([]byte(`{"type":"error","error":{"type":"invalid_request_error","message":"captured"}}`))),
+					Request:    req,
+				}, nil
+			})
+			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
+			auth := &cliproxyauth.Auth{ID: "claude-passthrough", Attributes: map[string]string{"api_key": "sk-ant-api03-passthrough"}}
+			opts := speedTierOptions(sdktranslator.FormatClaude, tc.tier, false)
+			opts.ResponseFormat = sdktranslator.FormatClaude
+			_, _ = NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-new-model", Payload: []byte(tc.payload)}, opts)
+			if len(body) == 0 {
+				t.Fatal("request never reached upstream")
+			}
+			if gjson.GetBytes(body, "speed").Exists() != tc.wantSpeed {
+				t.Fatalf("speed present = %v, want %v: %s", gjson.GetBytes(body, "speed").Exists(), tc.wantSpeed, body)
+			}
+			if gjson.GetBytes(body, "service_tier").Exists() {
+				t.Fatalf("foreign service_tier reached Claude: %s", body)
+			}
+		})
+	}
+}

@@ -13,6 +13,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	"github.com/tidwall/gjson"
@@ -117,5 +118,35 @@ func TestSpeedTierReachesIncoFastEndpointEndToEnd(t *testing.T) {
 				t.Fatalf("response model = %q, want base alias", got)
 			}
 		})
+	}
+}
+
+// Follow-up websocket frames are read the way execution reads a request, and
+// a tier that dispatches to its own route is marked for rerouting.
+func TestResolveWebsocketTurn(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: okBody}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+
+	cases := []struct {
+		name    string
+		payload string
+		want    coreexecutor.WebsocketTurn
+	}{
+		{name: "plain", payload: `{"model":"glm-5.3-flash","service_tier":"flex"}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", ServiceTier: "flex"}},
+		{name: "native slug", payload: `{"model":"glm-5.3-flash:fast"}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", SpeedTier: "fast", ServiceTier: "fast"}},
+		{name: "routed tier", payload: `{"model":"my-custom-model","service_tier":"priority"}`, want: coreexecutor.WebsocketTurn{Model: "my-custom-model", SpeedTier: "fast", ServiceTier: "priority", Reroute: true}},
+		{name: "no model", payload: `{"service_tier":"default"}`, want: coreexecutor.WebsocketTurn{ServiceTier: "default"}},
+	}
+	for _, tc := range cases {
+		if got := f.handler.ResolveWebsocketTurn([]byte(tc.payload)); got == nil || *got != tc.want {
+			t.Fatalf("%s: turn = %+v, want %+v", tc.name, got, tc.want)
+		}
+	}
+	if got := f.handler.SpeedTierDispatchModel("my-custom-model", []byte(`{"speed":"fast"}`)); got != "my-custom-model:fast" {
+		t.Fatalf("dispatch model = %q, want the tier route", got)
+	}
+	if got := f.handler.SpeedTierDispatchModel("glm-5.3-flash:fast", nil); got != "glm-5.3-flash" {
+		t.Fatalf("dispatch model = %q, want the base model", got)
 	}
 }

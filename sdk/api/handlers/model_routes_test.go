@@ -214,8 +214,10 @@ func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
 			if call.requestedModel != "my-custom-model" || call.serviceTier != tc.usage {
 				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, %s)", call.requestedModel, call.serviceTier, tc.usage)
 			}
-			if call.speedTier != nil {
-				t.Fatalf("tier route target still owes speed tier %v", call.speedTier)
+			// The tier stays owed; the OpenAI-compatible Inco target expresses
+			// nothing more, while a native Codex or Claude target would.
+			if call.speedTier != "fast" {
+				t.Fatalf("tier route target owes speed tier %v, want fast", call.speedTier)
 			}
 			if gjson.GetBytes(call.payload, "service_tier").Exists() || gjson.GetBytes(call.payload, "speed").Exists() {
 				t.Fatalf("tier fields reached the route target: %s", call.payload)

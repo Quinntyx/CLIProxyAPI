@@ -275,7 +275,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		socketCtx, cancelSocket := context.WithCancel(c.Request.Context())
 		defer cancelSocket()
 		c.Request = c.Request.WithContext(socketCtx)
-		duplexInput = readResponsesWebsocketInput(socketCtx, cancelSocket, conn)
+		duplexInput = readResponsesWebsocketInput(socketCtx, cancelSocket, conn, h.ResolveWebsocketTurn)
 	}
 	writer := newResponsesWebsocketWriter(conn)
 	passthroughSessionID := uuid.NewString()
@@ -451,8 +451,9 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			requestModelName = strings.TrimSpace(gjson.GetBytes(lastRequest, "model").String())
 		}
 		// Session pinning, passthrough and compaction checks look up the model
-		// the turn runs on, so a "<model>:fast" slug keeps its session.
-		sessionModelName := h.SpeedTierBaseModel(requestModelName, payload)
+		// the turn dispatches to: a "<model>:fast" slug keeps its session unless
+		// the tier has its own route.
+		sessionModelName := h.SpeedTierDispatchModel(requestModelName, payload)
 		executionParent := context.WithValue(c.Request.Context(), "gin", c)
 		executionParent, routeOverridesModelResolution := h.PrepareStreamModelRoute(
 			executionParent,
@@ -466,7 +467,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		// Burn/cap switches occur only at turn boundaries, before any input is accepted upstream.
 		// A cached delta belongs to the old account: reject it so the client reconnects with FULL context.
 		if pinnedAuthID != "" && h.AuthManager != nil {
-			if current, ok := sessionAuthByID(pinnedAuthID); ok && (!coreauth.DefaultBurnController.RefreshCaps(c.Request.Context(), current) || coreauth.DefaultBurnController.WantsSwitch(current, h.AuthManager.List(), time.Now(), h.SpeedTierBaseModel(explicitRequestModelName, payload))) {
+			if current, ok := sessionAuthByID(pinnedAuthID); ok && (!coreauth.DefaultBurnController.RefreshCaps(c.Request.Context(), current) || coreauth.DefaultBurnController.WantsSwitch(current, h.AuthManager.List(), time.Now(), h.SpeedTierDispatchModel(explicitRequestModelName, payload))) {
 				forgetPinnedAuth()
 				h.AuthManager.CloseExecutionSession(passthroughSessionID)
 				upstreamMode = responsesWebsocketUpstreamModeUnknown

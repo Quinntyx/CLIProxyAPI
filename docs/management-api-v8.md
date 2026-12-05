@@ -203,8 +203,9 @@ Codex client catalog (`priority`, plus `ultrafast` where the catalog offers it) 
 Codex is the only provider serving them. Claude models with fast mode list `fast`.
 A route alias `X` lists `fast` while a route `X:fast` is also configured and has an
 available target. A paired `X:fast` alias, or `X:ultrafast`, is left out of both
-lists while `X` is listed, and stays routable. An `X:fast` route without an `X`
-route is an ordinary alias.
+lists, and of the Codex client catalog, and stays routable. The Codex client
+catalog lists the same tiers for `X`. An `X:fast` route without an `X` route is an
+ordinary alias.
 
 A request asks for a tier either way:
 
@@ -218,15 +219,20 @@ that model: a provider model id such as Inco's `deepseek-v4.1-flash:fast`, or an
 and whatever target they pick runs on the resolved model and tier.
 
 A routed model tries its `X:<tier>` route first and then the `X` route, which also
-serves a tier without its own route. Routed requests never carry `service_tier` or
-`speed` to a target. Codex receives `service_tier: "priority"`, or `"ultrafast"`
-where its catalog lists it. Claude models with fast mode receive `speed: "fast"`
-without `service_tier`; other Claude models get neither. Direct OpenAI-compatible
-providers receive the client's own fields unchanged, and token counting drops the
-tier. Responses, usage records and payload rules see the base model `X`; a payload
-rule for a tier route's traffic matches that route's target model. Usage records the client's `service_tier`
-value when it names the tier, otherwise the canonical tier (`fast`, `ultrafast`).
-With Home enabled, CLIProxyAPIHome owns routing and catalogs, and requests pass
+serves a tier without its own route; falling back from a tier route is logged.
+Routed requests never carry the client's `service_tier` or `speed` to a target. Each
+executor writes the tier in its upstream's form: Codex receives
+`service_tier: "priority"`, or `"ultrafast"` where its catalog lists it. Claude
+models with fast mode receive `speed: "fast"`; other Claude models get no added
+field, and a `service_tier` Anthropic does not accept is removed. OpenAI-compatible
+providers, including a fast endpoint such as Inco's, receive no tier fields from a
+route and the client's own fields on direct requests. Token counting drops the tier.
+On a Responses websocket each follow-up turn gets its own tier, and a turn whose
+tier has its own route moves off the open upstream connection. Responses, usage
+records and payload rules see the base model `X`; a payload rule for a tier route's
+traffic matches that route's target model. Usage records the client's
+`service_tier` value when it names the tier, otherwise the canonical tier (`fast`,
+`ultrafast`). With Home enabled, CLIProxyAPIHome owns routing and catalogs, and requests pass
 through without tier resolution.
 
 ## OAuth

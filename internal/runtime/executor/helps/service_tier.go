@@ -4,6 +4,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
 
@@ -29,15 +30,14 @@ func ApplyCodexSpeedTier(body []byte, opts cliproxyexecutor.Options, model strin
 }
 
 // ApplyClaudeSpeedTier writes an owed speed tier as Anthropic speed "fast" on
-// models with fast mode, and drops it on models without, which reject the
-// field. Anthropic has one fast tier, so Ultrafast degrades to it. Callers
-// invoke it after translation and before user payload rules.
+// models Anthropic documents with fast mode; Ultrafast degrades to that single
+// fast tier. On other models it adds nothing and leaves a speed field the
+// client sent itself for the upstream to judge. A service_tier value Anthropic
+// does not accept (fast, priority, flex, default, ...) is always removed.
+// Callers invoke it after translation and before user payload rules.
 func ApplyClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options, model string) []byte {
-	if owedSpeedTier(opts) == "" || len(body) == 0 {
-		return body
-	}
-	body = servicetier.StripBody(body)
-	if !registry.ClaudeSupportsFastMode(model) {
+	body = dropForeignClaudeServiceTier(body)
+	if owedSpeedTier(opts) == "" || len(body) == 0 || !registry.ClaudeSupportsFastMode(model) {
 		return body
 	}
 	if updated, errSet := sjson.SetBytes(body, "speed", "fast"); errSet == nil {
@@ -46,26 +46,48 @@ func ApplyClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options, model stri
 	return body
 }
 
-// DropSpeedTier removes the client tier fields when a tier is owed, for
-// requests such as token counting that a tier does not change.
-func DropSpeedTier(body []byte, opts cliproxyexecutor.Options) []byte {
+// DropClaudeSpeedTier prepares a Claude token count request: the count is the
+// same at every speed, so an owed tier leaves no speed field, and a service_tier
+// Anthropic does not accept is removed.
+func DropClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options) []byte {
+	body = dropForeignClaudeServiceTier(body)
 	if owedSpeedTier(opts) == "" {
 		return body
 	}
 	return servicetier.StripBody(body)
 }
 
-// WithSpeedTier returns a copy of the execution metadata owing tier, or no
-// tier when tier is empty, for a follow-up turn that carries its own tier.
-func WithSpeedTier(metadata map[string]any, tier string) map[string]any {
+// dropForeignClaudeServiceTier keeps only the service_tier values the
+// Messages API accepts ("auto", "standard_only").
+func dropForeignClaudeServiceTier(body []byte) []byte {
+	value := gjson.GetBytes(body, "service_tier")
+	if !value.Exists() {
+		return body
+	}
+	switch value.String() {
+	case "auto", "standard_only":
+		return body
+	}
+	if updated, errDelete := sjson.DeleteBytes(body, "service_tier"); errDelete == nil {
+		body = updated
+	}
+	return body
+}
+
+// WithWebsocketTurn returns a copy of the execution metadata carrying a
+// follow-up websocket turn's own tier and usage label.
+func WithWebsocketTurn(metadata map[string]any, turn *cliproxyexecutor.WebsocketTurn) map[string]any {
 	out := make(map[string]any, len(metadata)+1)
 	for key, value := range metadata {
 		out[key] = value
 	}
-	if tier == "" {
+	if turn.SpeedTier == "" {
 		delete(out, cliproxyexecutor.SpeedTierMetadataKey)
 	} else {
-		out[cliproxyexecutor.SpeedTierMetadataKey] = tier
+		out[cliproxyexecutor.SpeedTierMetadataKey] = turn.SpeedTier
+	}
+	if turn.ServiceTier != "" {
+		out[cliproxyexecutor.ServiceTierMetadataKey] = turn.ServiceTier
 	}
 	return out
 }
