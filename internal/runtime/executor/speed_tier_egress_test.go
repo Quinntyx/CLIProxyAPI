@@ -223,3 +223,28 @@ func TestClaudeExecutorReconcilesTierFields(t *testing.T) {
 		})
 	}
 }
+
+// A payload default rule treats the owed tier as set by the client, so slug
+// and body forms send the same service_tier.
+func TestCodexSpeedTierCountsAsClientSetForPayloadDefaults(t *testing.T) {
+	for _, payload := range []string{
+		`{"model":"gpt-5.5","messages":[{"role":"user","content":"hi"}]}`,
+		`{"model":"gpt-5.5","service_tier":"fast","messages":[{"role":"user","content":"hi"}]}`,
+	} {
+		var captured capturedCodexRequest
+		server := newCodexRoutingHintServer(t, &captured)
+		cfg := &config.Config{Payload: config.PayloadConfig{Default: []config.PayloadRule{{
+			Models: []config.PayloadModelRule{{Name: "gpt-5.5"}},
+			Params: map[string]any{"service_tier": "flex"},
+		}}}}
+		opts := speedTierOptions(sdktranslator.FormatOpenAI, "fast", false)
+		opts.OriginalRequest = []byte(payload)
+		if _, err := NewCodexExecutor(cfg).Execute(context.Background(), codexOAuthTestAuth(server.URL), cliproxyexecutor.Request{Model: "gpt-5.5", Payload: []byte(payload)}, opts); err != nil {
+			t.Fatalf("Execute error: %v", err)
+		}
+		server.Close()
+		if got := captured.serviceTier.String(); got != "priority" {
+			t.Fatalf("%s: service_tier = %q, want priority", payload, got)
+		}
+	}
+}

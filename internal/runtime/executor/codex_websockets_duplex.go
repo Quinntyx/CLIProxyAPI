@@ -62,7 +62,13 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	}
 	var initialTurn *cliproxyexecutor.WebsocketTurn
 	if resolveTurn != nil {
-		initialTurn = resolveTurn(initialModel, initial.originalPayload)
+		// A routed request reaches here without its body tier fields; the
+		// tier it was dispatched with travels in metadata.
+		initialPayload := initial.originalPayload
+		if tier, _ := opts.Metadata[cliproxyexecutor.SpeedTierMetadataKey].(string); tier != "" {
+			initialPayload, _ = sjson.SetBytes(append([]byte(nil), initialPayload...), "service_tier", tier)
+		}
+		initialTurn = resolveTurn(initialModel, initialPayload)
 	}
 	responseID := ""
 	responseSettings := make(map[string]*codexWebsocketPrepared)

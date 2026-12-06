@@ -87,6 +87,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 		return nil, err
 	}
 	body = helps.ApplyClaudeSpeedTier(body, opts, upstreamModel)
+	originalTranslated = helps.ApplyClaudeSpeedTier(originalTranslated, opts, upstreamModel)
 	if rebuildMidSystemMessageEnabled(e.cfg, auth) {
 		body = rebuildMidSystemMessagesToTopLevel(body)
 	}

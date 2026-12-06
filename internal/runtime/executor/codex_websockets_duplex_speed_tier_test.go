@@ -51,6 +51,9 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 		{name: "model-less tier routed elsewhere", first: `{"model":"routed"}`, second: `{"type":"response.create","service_tier":"fast"}`, wantReplay: true},
 		{name: "stays on the tier route", first: `{"model":"routed:fast"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed:fast"}`, wantTier: "priority"},
 		{name: "leaves the tier route", first: `{"model":"routed:fast"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed"}`, wantReplay: true},
+		// A routed first request arrives without its body tier; its tier is in metadata.
+		{name: "routed body tier stays on the tier route", first: `{"model":"routed"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed","service_tier":"fast"}`, wantTier: "priority"},
+		{name: "routed body tier leaves the tier route", first: `{"model":"routed"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed"}`, wantReplay: true},
 		{name: "home passthrough", first: `{"model":"gpt-6-astra"}`, second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"ultrafast"}`, noResolver: true, wantTier: "ultrafast"},
 	}
 	for _, tc := range cases {

@@ -776,6 +776,7 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		return nil, err
 	}
 	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
 
 	finalizePayload := helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts)
 	body = helps.SetStringIfDifferent(body, "model", baseModel)

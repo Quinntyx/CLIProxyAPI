@@ -52,6 +52,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 		return resp, err
 	}
 	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
@@ -234,6 +235,7 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		return resp, err
 	}
 	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
 
 	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
