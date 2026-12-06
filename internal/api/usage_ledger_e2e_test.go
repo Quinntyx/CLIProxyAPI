@@ -530,12 +530,24 @@ func TestCodexBootstrapFailoverRowsUseDeliveredIDs(t *testing.T) {
 	if len(page.Requests) != 2 {
 		t.Fatalf("ledger rows = %d, want 2: %+v", len(page.Requests), page.Requests)
 	}
+	// Each attempt's row is appended when that attempt ends, so commit order may
+	// differ from attempt order.
 	failed, delivered := page.Requests[0], page.Requests[1]
+	if delivered.Failed {
+		failed, delivered = delivered, failed
+	}
 	if !failed.Failed || failed.ResponseID != nil {
 		t.Fatalf("failed attempt row: failed=%t response_id=%v", failed.Failed, failed.ResponseID)
 	}
 	if delivered.Failed || delivered.ResponseID == nil || *delivered.ResponseID != "resp_e2e" {
 		t.Fatalf("delivered attempt row: failed=%t response_id=%v", delivered.Failed, delivered.ResponseID)
+	}
+	// Each attempt's row carries only that attempt's usage.
+	if tokens := delivered.Tokens; tokens.InputUncached != 4 || tokens.Output != 2 || tokens.CacheRead != 0 {
+		t.Fatalf("delivered attempt tokens = %+v, want 4 input and 2 output", tokens)
+	}
+	if tokens := failed.Tokens; tokens.InputUncached != 0 || tokens.Output != 0 {
+		t.Fatalf("failed attempt tokens = %+v, want none", tokens)
 	}
 }
 

@@ -171,7 +171,11 @@ func TestAbortAfterTheResponseEndedIsIgnored(t *testing.T) {
 		"claude":          `event: message_stop` + "\n" + `data: {"type":"message_stop"}`,
 		"openai-response": `{"type":"response.completed","response":{"id":"resp_1","object":"response"}}`,
 		"openai":          `data: [DONE]`,
+		// Passthrough forwards upstream bytes as they are, spacing included.
+		"claude ":          `data: {"type" : "message_stop"}`,
+		"openai-response ": "{\"type\":\n \"response.incomplete\"}",
 	} {
+		format = strings.TrimSpace(format)
 		ctx := WithCapture(context.Background())
 		Deliver(ctx, format, []byte(last))
 		Abort(ctx)

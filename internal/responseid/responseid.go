@@ -348,16 +348,13 @@ func completeFieldLine(pending []byte) bool {
 }
 
 // endsResponse reports whether delivered output carries the event that ends a
-// streamed response. Quotes in JSON string values are escaped, so response text
-// cannot produce the "type" sequences.
+// streamed response.
 func endsResponse(format string, payload []byte) bool {
 	switch format {
 	case formatClaude:
-		return bytes.Contains(payload, []byte(`"type":"message_stop"`))
+		return hasType(payload, "message_stop")
 	case formatOpenAIResponses:
-		return bytes.Contains(payload, []byte(`"type":"response.completed"`)) ||
-			bytes.Contains(payload, []byte(`"type":"response.incomplete"`)) ||
-			bytes.Contains(payload, []byte(`"type":"response.failed"`))
+		return hasType(payload, "response.completed", "response.incomplete", "response.failed")
 	case formatOpenAI:
 		// The terminator arrives as its own chunk, with or without SSE framing.
 		data := bytes.TrimSpace(payload)
@@ -367,6 +364,30 @@ func endsResponse(format string, payload []byte) bool {
 		return bytes.Equal(data, []byte("[DONE]"))
 	}
 	return false
+}
+
+// hasType reports whether payload contains a JSON member "type" whose value is
+// one of values, with any whitespace around the colon. Quotes inside JSON string
+// values are escaped, so response text cannot produce such a member.
+func hasType(payload []byte, values ...string) bool {
+	key := []byte(`"type"`)
+	for rest := payload; ; {
+		i := bytes.Index(rest, key)
+		if i < 0 {
+			return false
+		}
+		rest = rest[i+len(key):]
+		value := bytes.TrimLeft(rest, " \t\r\n")
+		if len(value) == 0 || value[0] != ':' {
+			continue
+		}
+		value = bytes.TrimLeft(value[1:], " \t\r\n")
+		for _, want := range values {
+			if bytes.HasPrefix(value, []byte(`"`+want+`"`)) {
+				return true
+			}
+		}
+	}
 }
 
 func supported(format string) bool {

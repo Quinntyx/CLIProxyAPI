@@ -1,6 +1,7 @@
 package usageledger
 
 import (
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -486,5 +487,119 @@ func TestOpenCreatesMissingParents(t *testing.T) {
 	store := openTestStore(t, dir, 30, newTestClock())
 	if seq := appendTagged(t, store, "t"); seq != 1 {
 		t.Fatalf("seq = %d", seq)
+	}
+}
+
+// faultyFile fails the next Write, Sync or Truncate on request.
+type faultyFile struct {
+	appendFile
+	failWrite, failSync, failTruncate bool
+	partial                           int
+}
+
+func (f *faultyFile) Write(p []byte) (int, error) {
+	if f.failWrite {
+		f.failWrite = false
+		n, _ := f.appendFile.Write(p[:f.partial])
+		return n, errors.New("injected write failure")
+	}
+	return f.appendFile.Write(p)
+}
+
+func (f *faultyFile) Sync() error {
+	if f.failSync {
+		f.failSync = false
+		return errors.New("injected sync failure")
+	}
+	return f.appendFile.Sync()
+}
+
+func (f *faultyFile) Truncate(size int64) error {
+	if f.failTruncate {
+		f.failTruncate = false
+		return errors.New("injected truncate failure")
+	}
+	return f.appendFile.Truncate(size)
+}
+
+func withFaultyFiles(t *testing.T) *faultyFile {
+	t.Helper()
+	fault := &faultyFile{}
+	previous := openAppendFile
+	openAppendFile = func(path string) (appendFile, error) {
+		file, err := previous(path)
+		if err != nil {
+			return nil, err
+		}
+		fault.appendFile = file
+		return fault, nil
+	}
+	t.Cleanup(func() { openAppendFile = previous })
+	return fault
+}
+
+func TestPartialWriteIsDiscardedAndAppendsContinue(t *testing.T) {
+	fault := withFaultyFiles(t)
+	dir := t.TempDir()
+	clock := newTestClock()
+	store := openTestStore(t, dir, 30, clock)
+	appendTagged(t, store, "t")
+	fault.failWrite, fault.partial = true, 10
+	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
+		t.Fatal("append with a failed write succeeded")
+	}
+	next := appendTagged(t, store, "t")
+	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1, next}) || next != 3 {
+		t.Fatalf("seqs = %v next = %d", seqs, next)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened := openTestStore(t, dir, 30, clock)
+	if _, seqs := querySeqs(t, reopened, 0, 10, ""); !equalSeqs(seqs, []uint64{1, 3}) {
+		t.Fatalf("seqs after reopen = %v", seqs)
+	}
+}
+
+func TestFailedSyncStopsAppendsAndIsNeverServed(t *testing.T) {
+	fault := withFaultyFiles(t)
+	dir := t.TempDir()
+	clock := newTestClock()
+	store := openTestStore(t, dir, 30, clock)
+	appendTagged(t, store, "t")
+	fault.failSync = true
+	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
+		t.Fatal("append with a failed sync succeeded")
+	}
+	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
+		t.Fatal("append after a failed sync succeeded")
+	}
+	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1}) {
+		t.Fatalf("unsynced row served: %v", seqs)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// The row reached the file, so reopening finds it under its own seq; no
+	// reader saw seq 2 before, and the next row follows it.
+	reopened := openTestStore(t, dir, 30, clock)
+	if next := appendTagged(t, reopened, "t"); next != 3 {
+		t.Fatalf("seq after reopen = %d, want 3", next)
+	}
+}
+
+func TestFailedRollbackStopsAppends(t *testing.T) {
+	fault := withFaultyFiles(t)
+	store := openTestStore(t, t.TempDir(), 30, newTestClock())
+	appendTagged(t, store, "t")
+	fault.failWrite, fault.partial, fault.failTruncate = true, 10, true
+	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
+		t.Fatal("append with a failed write succeeded")
+	}
+	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
+		t.Fatal("append after a failed rollback succeeded")
+	}
+	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1}) {
+		t.Fatalf("seqs = %v", seqs)
 	}
 }
