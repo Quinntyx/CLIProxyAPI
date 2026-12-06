@@ -54,8 +54,9 @@ type Record struct {
 	ResponseServiceTier string
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
-	// ResponseID is the response id as delivered to the client, empty when it
-	// could not be observed reliably on the serving path. When unset, Publish fills
+	// ResponseID is the response id as delivered to the client. It is captured
+	// only for requests with a valid UsageTag, and is empty when the request was
+	// untagged or the id could not be observed reliably on the serving path. When unset, Publish fills
 	// it once the record's attempt ends and holds the record until then, except
 	// for attempts carrying several responses, whose records set it themselves.
 	ResponseID string

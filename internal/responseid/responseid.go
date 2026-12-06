@@ -49,8 +49,6 @@ type Final struct {
 type group struct {
 	mu       sync.Mutex
 	captures []*capture
-	// client is the context of the client's request.
-	client context.Context
 }
 
 // capture holds one attempt's state. The id is searched until found; the capture
@@ -66,11 +64,11 @@ type capture struct {
 	aborted  bool
 	// handedOff marks a capture whose stream outlives the call that started it.
 	handedOff bool
-	// client is the context of the client's request; an attempt cut short while
-	// it is done was aborted, otherwise the proxy itself ended the attempt.
-	client  context.Context
-	endedAt time.Time
-	waiters []func(Final)
+	// completed marks delivered output that ended the response, after which the
+	// client can no longer miss any of it.
+	completed bool
+	endedAt   time.Time
+	waiters   []func(Final)
 }
 
 // WithoutClientID marks a call whose output the handler reshapes into a response
@@ -85,8 +83,8 @@ func WithoutClientID(ctx context.Context) context.Context {
 
 // WithCapture starts capturing one upstream attempt. A capture already in ctx
 // belongs to the previous attempt, which has ended, so it is finished first. The
-// capture also finishes when ctx is done, so waiters are always released; it is
-// then aborted when the client's request has ended too.
+// capture also finishes when ctx is done, unless a stream owns it, so waiters are
+// always released.
 func WithCapture(ctx context.Context) context.Context {
 	if ctx == nil {
 		ctx = context.Background()
@@ -95,9 +93,8 @@ func WithCapture(ctx context.Context) context.Context {
 	if suppressed, _ := ctx.Value(suppressKey{}).(bool); suppressed {
 		return context.WithValue(ctx, contextKey{}, (*capture)(nil))
 	}
-	c := &capture{client: ctx}
+	c := &capture{}
 	if g, _ := ctx.Value(groupKey{}).(*group); g != nil {
-		c.client = g.client
 		g.mu.Lock()
 		g.captures = append(g.captures, c)
 		g.mu.Unlock()
@@ -107,14 +104,13 @@ func WithCapture(ctx context.Context) context.Context {
 	return ctx
 }
 
-// WithAttempts scopes the captures started under ctx, the client's request
-// context, to one call; the returned function ends each of them except a capture
-// handed off to a stream.
+// WithAttempts scopes the captures started under ctx to one call; the returned
+// function ends each of them except a capture handed off to a stream.
 func WithAttempts(ctx context.Context) (context.Context, func()) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	g := &group{client: ctx}
+	g := &group{}
 	return context.WithValue(ctx, groupKey{}, g), func() {
 		g.mu.Lock()
 		captures := g.captures
@@ -131,7 +127,8 @@ func WithAttempts(ctx context.Context) (context.Context, func()) {
 	}
 }
 
-// Handoff transfers the attempt's capture to a stream that finishes it.
+// Handoff transfers the attempt's capture to a stream, which alone finishes it
+// and decides whether the client aborted.
 func Handoff(ctx context.Context) {
 	if c := from(ctx); c != nil {
 		c.mu.Lock()
@@ -154,11 +151,14 @@ func Finish(ctx context.Context) {
 	}
 }
 
-// Abort marks an attempt whose client stopped receiving before the response ended.
+// Abort marks an attempt whose client stopped receiving before the response
+// ended. It has no effect once the delivered output has ended the response.
 func Abort(ctx context.Context) {
 	if c := from(ctx); c != nil {
 		c.mu.Lock()
-		c.aborted = true
+		if !c.completed {
+			c.aborted = true
+		}
 		c.mu.Unlock()
 	}
 }
@@ -233,7 +233,13 @@ func from(ctx context.Context) *capture {
 func (c *capture) deliver(format string, payload []byte) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.final || c.ignored || c.searched || !supported(format) {
+	if c.final || c.ignored || !supported(format) {
+		return
+	}
+	if !c.completed && endsResponse(format, payload) {
+		c.completed = true
+	}
+	if c.searched {
 		return
 	}
 	c.format = format
@@ -244,15 +250,15 @@ func (c *capture) deliver(format string, payload []byte) {
 	c.scan(false)
 }
 
-// cancel ends an attempt whose context ended first. Only the end of the client's
-// request makes that an abort; the proxy also cancels attempts it has finished.
+// cancel ends an attempt whose context ended first. A stream that owns the
+// capture is left to finish it after deciding whether the client aborted.
 func (c *capture) cancel() {
 	c.mu.Lock()
-	if !c.final && c.client.Err() != nil {
-		c.aborted = true
-	}
+	owned := c.handedOff
 	c.mu.Unlock()
-	c.finish()
+	if !owned {
+		c.finish()
+	}
 }
 
 func (c *capture) finish() {
@@ -337,6 +343,28 @@ func completeFieldLine(pending []byte) bool {
 		if bytes.HasPrefix(line, []byte(field)) {
 			return true
 		}
+	}
+	return false
+}
+
+// endsResponse reports whether delivered output carries the event that ends a
+// streamed response. Quotes in JSON string values are escaped, so response text
+// cannot produce the "type" sequences.
+func endsResponse(format string, payload []byte) bool {
+	switch format {
+	case formatClaude:
+		return bytes.Contains(payload, []byte(`"type":"message_stop"`))
+	case formatOpenAIResponses:
+		return bytes.Contains(payload, []byte(`"type":"response.completed"`)) ||
+			bytes.Contains(payload, []byte(`"type":"response.incomplete"`)) ||
+			bytes.Contains(payload, []byte(`"type":"response.failed"`))
+	case formatOpenAI:
+		// The terminator arrives as its own chunk, with or without SSE framing.
+		data := bytes.TrimSpace(payload)
+		if rest, ok := bytes.CutPrefix(data, []byte("data:")); ok {
+			data = bytes.TrimSpace(rest)
+		}
+		return bytes.Equal(data, []byte("[DONE]"))
 	}
 	return false
 }

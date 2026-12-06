@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
+	"github.com/tidwall/gjson"
 )
 
 const (
@@ -637,9 +638,13 @@ func scanDayFile(path, day string) (*dayFile, error) {
 		}
 		offset := file.size
 		file.size += int64(len(line))
-		var row storedRow
-		if json.Unmarshal(line, &row) == nil && row.Seq > file.lastSeq {
-			file.addRow(row.Seq, row.CommittedMs, offset)
+		// Only the index fields are read; queries decode whole rows.
+		if !gjson.ValidBytes(line) {
+			continue
+		}
+		fields := gjson.GetManyBytes(line, "seq", "committed_ms")
+		if seq := fields[0].Uint(); fields[0].Type == gjson.Number && seq > file.lastSeq {
+			file.addRow(seq, fields[1].Int(), offset)
 		}
 	}
 	if errClose := handle.Close(); errClose != nil {

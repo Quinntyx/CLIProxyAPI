@@ -132,7 +132,7 @@ func TestNextAttemptEndsThePreviousOne(t *testing.T) {
 	}
 }
 
-func TestCancelledContextEndsTheAttemptAsAborted(t *testing.T) {
+func TestCancelledContextEndsTheAttempt(t *testing.T) {
 	parent, cancel := context.WithCancel(context.Background())
 	ctx := WithCapture(parent)
 	Deliver(ctx, "claude", []byte(`{"type":"message_start","message":{"id":"msg_gone"}}`))
@@ -140,18 +140,57 @@ func TestCancelledContextEndsTheAttemptAsAborted(t *testing.T) {
 	AfterFinal(ctx, func(f Final) { got <- f })
 	cancel()
 	final := <-got
-	if final.ID != "msg_gone" || !final.Aborted || final.EndedAt.IsZero() {
-		t.Fatalf("final = %+v, want aborted msg_gone with an end time", final)
+	// Cancellation alone is not an abort: the proxy also cancels finished attempts.
+	if final.ID != "msg_gone" || final.Aborted || final.EndedAt.IsZero() {
+		t.Fatalf("final = %+v, want msg_gone, not aborted, with an end time", final)
 	}
+}
 
-	// Cancellation after the attempt ended changes nothing.
-	parent, cancel = context.WithCancel(context.Background())
-	ctx = WithCapture(parent)
-	Finish(ctx)
-	cancel()
+func TestStreamOwnsAHandedOffCapture(t *testing.T) {
+	parent, cancel := context.WithCancel(context.Background())
+	ctx := WithCapture(parent)
+	Handoff(ctx)
+	got := make(chan Final, 1)
 	AfterFinal(ctx, func(f Final) { got <- f })
-	if final = <-got; final.Aborted {
-		t.Fatalf("attempt that ended before cancellation reported aborted: %+v", final)
+	cancel()
+	select {
+	case final := <-got:
+		t.Fatalf("cancellation ended a stream-owned capture: %+v", final)
+	default:
+	}
+	// The stream decides the abort before it ends the attempt.
+	Abort(ctx)
+	Finish(ctx)
+	if final := <-got; !final.Aborted {
+		t.Fatal("stream abort lost")
+	}
+}
+
+func TestAbortAfterTheResponseEndedIsIgnored(t *testing.T) {
+	for format, last := range map[string]string{
+		"claude":          `event: message_stop` + "\n" + `data: {"type":"message_stop"}`,
+		"openai-response": `{"type":"response.completed","response":{"id":"resp_1","object":"response"}}`,
+		"openai":          `data: [DONE]`,
+	} {
+		ctx := WithCapture(context.Background())
+		Deliver(ctx, format, []byte(last))
+		Abort(ctx)
+		Finish(ctx)
+		got := make(chan Final, 1)
+		AfterFinal(ctx, func(f Final) { got <- f })
+		if final := <-got; final.Aborted {
+			t.Fatalf("%s: client that left after the last event reported aborted", format)
+		}
+	}
+	// Text that merely mentions the terminator does not end the response.
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "openai", []byte(`{"id":"c","object":"chat.completion.chunk","choices":[{"delta":{"content":"[DONE] \"type\":\"message_stop\""}}]}`))
+	Abort(ctx)
+	Finish(ctx)
+	got := make(chan Final, 1)
+	AfterFinal(ctx, func(f Final) { got <- f })
+	if final := <-got; !final.Aborted {
+		t.Fatal("terminator text inside content ended the response")
 	}
 }
 
@@ -201,31 +240,6 @@ func TestAttemptGroupEndsAllButHandedOffCaptures(t *testing.T) {
 	Finish(streamed)
 	if got := <-results; got != "streamed:" {
 		t.Fatalf("handed-off release = %q", got)
-	}
-}
-
-func TestProxyCancellationIsNotAnAbort(t *testing.T) {
-	client, cancelClient := context.WithCancel(context.Background())
-	defer cancelClient()
-	ctx, end := WithAttempts(client)
-	defer end()
-	// The proxy releases an attempt by cancelling its own context.
-	attemptParent, release := context.WithCancel(ctx)
-	attempt := WithCapture(attemptParent)
-	got := make(chan Final, 1)
-	AfterFinal(attempt, func(f Final) { got <- f })
-	release()
-	if final := <-got; final.Aborted {
-		t.Fatal("proxy-side cancellation reported as a client abort")
-	}
-
-	attemptParent, release = context.WithCancel(ctx)
-	defer release()
-	attempt = WithCapture(attemptParent)
-	AfterFinal(attempt, func(f Final) { got <- f })
-	cancelClient()
-	if final := <-got; !final.Aborted {
-		t.Fatal("client cancellation not reported as an abort")
 	}
 }
 

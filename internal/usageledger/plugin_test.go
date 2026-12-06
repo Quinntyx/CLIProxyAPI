@@ -69,12 +69,12 @@ func TestPluginTakesAbortAndEndTimeFromTheAttempt(t *testing.T) {
 		t.Fatal("ledger not opened")
 	}
 
-	client, cancel := context.WithCancel(context.Background())
-	ctx, end := responseid.WithAttempts(client)
-	defer end()
-	attempt := responseid.WithCapture(ctx)
+	attempt := responseid.WithCapture(context.Background())
+	responseid.Handoff(attempt)
 	responseid.Deliver(attempt, "claude", []byte(`{"type":"message_start","message":{"id":"msg_left"}}`))
-	cancel()
+	// The stream saw the client leave before message_stop.
+	responseid.Abort(attempt)
+	responseid.Finish(attempt)
 	ended := make(chan responseid.Final, 1)
 	responseid.AfterFinal(attempt, func(f responseid.Final) { ended <- f })
 	final := <-ended
