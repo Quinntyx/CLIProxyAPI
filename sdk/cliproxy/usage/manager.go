@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -54,11 +53,8 @@ type Record struct {
 	ResponseServiceTier string
 	// ResponseModel stores the model name reported by the upstream response, empty when unknown.
 	ResponseModel string
-	// ResponseID is the response id as delivered to the client. It is captured
-	// only for requests with a valid UsageTag, and is empty when the request was
-	// untagged or the id could not be observed reliably on the serving path. When unset, Publish fills
-	// it once the record's attempt ends and holds the record until then, except
-	// for attempts carrying several responses, whose records set it themselves.
+	// ResponseID is the response id as delivered to the client, set only where the
+	// client receives the upstream response unchanged; empty otherwise.
 	ResponseID string
 	// UsageTag is the validated X-Usage-Tag of the inbound request.
 	UsageTag string
@@ -423,20 +419,6 @@ func (m *Manager) Publish(ctx context.Context, record Record) {
 		record.AgentID = attribution.AgentID
 		record.ParentAgentID = attribution.ParentAgentID
 	}
-	if record.ResponseID != "" {
-		m.enqueue(ctx, record)
-		return
-	}
-	// A record published while its attempt is still delivering output is held
-	// until the attempt ends, so every plugin sees the id the client received. An
-	// attempt that carries several responses sets ids itself and is never held.
-	responseid.AfterFinal(ctx, func(final responseid.Final) {
-		record.ResponseID = final.ID
-		m.enqueue(ctx, record)
-	})
-}
-
-func (m *Manager) enqueue(ctx context.Context, record Record) {
 	// ensure worker is running even if Start was not called explicitly
 	m.Start(context.Background())
 	m.mu.Lock()

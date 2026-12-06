@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageattempt"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
@@ -127,8 +127,8 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 	responseFormat := string(cliproxyexecutor.ResponseFormatOrSource(opts))
 	go func() {
 		defer close(out)
-		// The attempt ends with this stream; its usage records take the delivered id.
-		defer responseid.Finish(ctx)
+		// The attempt ends with this stream, after it decided whether the client left.
+		defer usageattempt.Finish(ctx)
 		var failed bool
 		forward := true
 		var rewriter *StreamRewriter
@@ -175,16 +175,16 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 			chunk.Payload = payload
 			if ctx == nil {
 				out <- chunk
-				responseid.Deliver(ctx, responseFormat, payload)
+				usageattempt.Delivered(ctx, responseFormat, payload)
 				return true
 			}
 			select {
 			case <-ctx.Done():
 				forward = false
-				responseid.Abort(ctx)
+				usageattempt.Abort(ctx)
 				return false
 			case out <- chunk:
-				responseid.Deliver(ctx, responseFormat, payload)
+				usageattempt.Delivered(ctx, responseFormat, payload)
 				return true
 			}
 		}
@@ -202,7 +202,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		}
 		if ctx != nil && ctx.Err() != nil {
 			// The request ended before the stream did: the client left mid-response.
-			responseid.Abort(ctx)
+			usageattempt.Abort(ctx)
 		}
 		if tail := finishForceMappedStreamChunks(rewriter); len(tail) > 0 {
 			tailChunk := cliproxyexecutor.StreamChunk{Payload: tail}
@@ -218,7 +218,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 }
 
 func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor ProviderExecutor, auth *Auth, provider string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, routeModel, executionModel string, execModels []string, pooled bool, aliasResult OAuthModelAliasResult, routing *apiKeyModelRoutingSnapshot, allowRetry bool, ephemeralResult bool) (*cliproxyexecutor.StreamResult, error) {
-	ctx, endAttempts := responseid.WithAttempts(ctx)
+	ctx, endAttempts := usageattempt.WithGroup(ctx)
 	defer endAttempts()
 	if executor == nil {
 		return nil, &Error{Code: "executor_not_found", Message: "executor not registered"}
@@ -474,7 +474,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			remaining = closedCh
 		}
 		attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, execModel, aliasResult)
-		responseid.Handoff(ctx)
+		usageattempt.Handoff(ctx)
 		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, routeModel, streamResult.Headers, buffered, remaining, attemptAliasResult, ephemeralResult, execOpts), nil
 	}
 	if lastErr == nil {

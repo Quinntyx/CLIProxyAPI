@@ -16,7 +16,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageattempt"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	cliproxysession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
@@ -27,31 +27,24 @@ import (
 
 func newUpstreamAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
-	ctx = withResponseCapture(ctx)
+	ctx = startTrackedAttempt(ctx)
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 }
 
-// newCountAttemptContext prepares a token-count attempt. Counting delivers no
-// response and publishes no usage, so it needs no response id capture.
+// newCountAttemptContext prepares a token-count attempt. Counting publishes no
+// usage, so the attempt is not tracked for the request ledger.
 func newCountAttemptContext(ctx context.Context) context.Context {
 	ctx = logging.WithFreshResponseHeadersHolder(ctx)
 	return cliproxyexecutor.WithUpstreamAttemptTracker(ctx)
 }
 
-// withResponseCapture starts capturing the client-visible response id of one
-// attempt. Only tagged requests feed the request ledger, which is what needs it.
-func withResponseCapture(ctx context.Context) context.Context {
+// startTrackedAttempt tracks when the attempt ends, so the request ledger appends
+// its row then. Only tagged requests feed the ledger.
+func startTrackedAttempt(ctx context.Context) context.Context {
 	if coreusage.AttributionFromContext(ctx).Tag != "" {
-		return responseid.WithCapture(ctx)
+		return usageattempt.Start(ctx)
 	}
 	return ctx
-}
-
-// deliverResponse records the non-stream body returned to the client as the
-// attempt's delivered output and ends the attempt.
-func deliverResponse(ctx context.Context, opts cliproxyexecutor.Options, resp cliproxyexecutor.Response) {
-	responseid.Deliver(ctx, string(cliproxyexecutor.ResponseFormatOrSource(opts)), resp.Payload)
-	responseid.Finish(ctx)
 }
 
 func claudeOAuthRequestCancellation(ctx context.Context, auth *Auth, err error) error {
@@ -506,7 +499,7 @@ func executorForAuth(executor ProviderExecutor, auth *Auth) ProviderExecutor {
 }
 
 func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, maxRetryCredentials int, retryRound int, defaultRequestRetry int) (cliproxyexecutor.Response, error) {
-	ctx, endAttempts := responseid.WithAttempts(ctx)
+	ctx, endAttempts := usageattempt.WithGroup(ctx)
 	defer endAttempts()
 	if len(providers) == 0 {
 		return cliproxyexecutor.Response{}, &Error{Code: "provider_not_found", Message: "no provider supplied"}
@@ -695,7 +688,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 			m.MarkResult(execCtx, result)
 			attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, upstreamModel, aliasResult)
 			rewriteForceMappedResponse(&resp, attemptAliasResult)
-			deliverResponse(execCtx, execOpts, resp)
+			usageattempt.Finish(execCtx)
 			return resp, nil
 		}
 		if authErr != nil {

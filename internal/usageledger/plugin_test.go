@@ -7,7 +7,7 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageattempt"
 	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
@@ -69,19 +69,22 @@ func TestPluginTakesAbortAndEndTimeFromTheAttempt(t *testing.T) {
 		t.Fatal("ledger not opened")
 	}
 
-	attempt := responseid.WithCapture(context.Background())
-	responseid.Handoff(attempt)
-	responseid.Deliver(attempt, "claude", []byte(`{"type":"message_start","message":{"id":"msg_left"}}`))
+	attempt := usageattempt.Start(context.Background())
+	usageattempt.Handoff(attempt)
+	// Usage is reported mid-stream; the row waits for the attempt to end.
+	plugin := ledgerPlugin{}
+	started := time.Now().Add(-2 * time.Hour)
+	plugin.HandleUsage(attempt, coreusage.Record{UsageTag: "t", RequestedAt: started, Latency: time.Hour, ResponseID: "msg_left"})
+	if page, _ := store.Query(0, 10, ""); len(page.Requests) != 0 {
+		t.Fatalf("row appended before its attempt ended: %+v", page.Requests)
+	}
+	// Waiters run in registration order, so this one runs after the append.
+	ended := make(chan usageattempt.Outcome, 1)
+	usageattempt.AfterEnd(attempt, func(o usageattempt.Outcome) { ended <- o })
 	// The stream saw the client leave before message_stop.
-	responseid.Abort(attempt)
-	responseid.Finish(attempt)
-	ended := make(chan responseid.Final, 1)
-	responseid.AfterFinal(attempt, func(f responseid.Final) { ended <- f })
+	usageattempt.Abort(attempt)
+	usageattempt.Finish(attempt)
 	final := <-ended
-
-	// Usage was reported an hour before the attempt ended.
-	started := final.EndedAt.Add(-2 * time.Hour)
-	ledgerPlugin{}.HandleUsage(attempt, coreusage.Record{UsageTag: "t", RequestedAt: started, Latency: time.Hour, ResponseID: final.ID})
 	page, err := store.Query(0, 10, "")
 	if err != nil || len(page.Requests) != 1 {
 		t.Fatalf("rows = %+v, %v", page.Requests, err)

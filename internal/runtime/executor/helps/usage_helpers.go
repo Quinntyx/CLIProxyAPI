@@ -17,7 +17,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/responseid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -63,8 +62,8 @@ type UsageReporter struct {
 	// model, so later frames skip parsing entirely.
 	responseModelFinal atomic.Bool
 
-	// responseID overrides the attempt's captured response id for executors that
-	// serve several responses in one attempt.
+	// responseID is the response id the client receives, set by executors that
+	// forward the upstream response unchanged; empty when it is not known.
 	responseID string
 
 	upstreamModelMu sync.RWMutex
@@ -248,12 +247,22 @@ func (r *UsageReporter) SetResponseModel(model string) {
 }
 
 // SetResponseID sets the client-visible response id of this reporter's records.
-// Call it on the goroutine that publishes.
+// Call it on the goroutine that publishes, and only where the client receives
+// the upstream response unchanged. Ids with whitespace or control characters,
+// or longer than maxResponseIDLength, are dropped.
 func (r *UsageReporter) SetResponseID(id string) {
-	if r != nil {
-		r.responseID = responseid.Clean(strings.TrimSpace(id))
+	if r == nil {
+		return
 	}
+	id = strings.TrimSpace(id)
+	if len(id) > maxResponseIDLength || strings.IndexFunc(id, func(c rune) bool { return c <= ' ' || c == 0x7f }) >= 0 {
+		id = ""
+	}
+	r.responseID = id
 }
+
+// maxResponseIDLength guards usage records against a runaway upstream value.
+const maxResponseIDLength = 4096
 
 // SetUpstreamModel records the upstream model expected to be served when it differs
 // from the requested model (e.g. due to provider-specific mapping or canonicalization).

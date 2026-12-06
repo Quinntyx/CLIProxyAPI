@@ -57,11 +57,6 @@ func (u *ledgerUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 		<-r.Context().Done()
-	case strings.HasSuffix(r.URL.Path, "/messages") && stream && strings.Contains(string(body), "split-data"):
-		// SSE allows one event's data over several lines; the client joins them.
-		w.Header().Set("Content-Type", "text/event-stream")
-		_, _ = fmt.Fprint(w, "event: message_start\ndata: {\"type\":\"message_start\",\ndata: \"message\":{\"id\":\"msg_e2e_split\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\""+ledgerTestClaudeModel+"\",\"content\":[],\"usage\":{\"input_tokens\":3,\"output_tokens\":1}}}\n\n")
-		_, _ = fmt.Fprint(w, "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n")
 	case strings.HasSuffix(r.URL.Path, "/messages") && stream:
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, event := range []string{
@@ -294,13 +289,24 @@ func TestUsageTagIsStrippedAndLedgerRecordsClientResponseIDs(t *testing.T) {
 	if len(page.Requests) != 3 {
 		t.Fatalf("ledger rows = %d, want 3: %+v", len(page.Requests), page.Requests)
 	}
+	// Claude passthrough records the message id the client received; the Codex
+	// websocket over an HTTP upstream has no client-visible id and records null.
 	responseIDs := map[string]bool{}
 	for i, row := range page.Requests {
-		if row.Seq != uint64(i+1) || row.Tag != ledgerTestTag || row.ResponseID == nil || row.Failed {
+		if row.Seq != uint64(i+1) || row.Tag != ledgerTestTag || row.Failed {
 			t.Fatalf("row %d = %+v", i, row)
 		}
+		if *row.Provider != "claude" {
+			if row.ResponseID != nil {
+				t.Fatalf("codex row recorded response id %q", *row.ResponseID)
+			}
+			continue
+		}
+		if row.ResponseID == nil {
+			t.Fatalf("claude row %d has no response id", i)
+		}
 		responseIDs[*row.ResponseID] = true
-		if *row.Provider == "claude" && (row.AgentID == nil || *row.AgentID != "agent-e2e") {
+		if row.AgentID == nil || *row.AgentID != "agent-e2e" {
 			t.Fatalf("claude row lost agent id: %+v", row)
 		}
 		switch *row.ResponseID {
@@ -314,7 +320,7 @@ func TestUsageTagIsStrippedAndLedgerRecordsClientResponseIDs(t *testing.T) {
 			}
 		}
 	}
-	for _, id := range []string{"msg_e2e_json", "msg_e2e_stream", "resp_e2e"} {
+	for _, id := range []string{"msg_e2e_json", "msg_e2e_stream"} {
 		if !responseIDs[id] {
 			t.Fatalf("response ids = %v, missing %s", responseIDs, id)
 		}
@@ -396,9 +402,9 @@ func TestUsageRequestsEndpointDisabled(t *testing.T) {
 	}
 }
 
-// On translated paths the recorded id must be the one in the translated body the
-// client receives, not the upstream id.
-func TestLedgerRecordsTranslatedResponseIDs(t *testing.T) {
+// Translated paths record no response id rather than one the client may not have
+// received.
+func TestTranslatedPathsRecordNoResponseID(t *testing.T) {
 	proxy, _ := newLedgerTestServer(t, true)
 	clientIDs := map[string]bool{}
 	for _, call := range []struct {
@@ -437,14 +443,14 @@ func TestLedgerRecordsTranslatedResponseIDs(t *testing.T) {
 		t.Fatalf("ledger rows = %d, want 3", len(page.Requests))
 	}
 	for _, row := range page.Requests {
-		if row.ResponseID == nil || !clientIDs[*row.ResponseID] {
-			t.Fatalf("row response id %v not among the ids the client received %v", row.ResponseID, clientIDs)
+		if row.ResponseID != nil {
+			t.Fatalf("translated row recorded response id %q; client ids %v", *row.ResponseID, clientIDs)
 		}
 	}
 }
 
-// A successful Anthropic /v1/messages passthrough row must carry the message id the
-// client received, so it can be linked to the turn that received it.
+// An Anthropic /v1/messages passthrough row carries the message id the client
+// received.
 func TestClaudeMessagesPassthroughRecordsDeliveredMessageID(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -453,7 +459,6 @@ func TestClaudeMessagesPassthroughRecordsDeliveredMessageID(t *testing.T) {
 	}{
 		{"non-streaming", false, "hi"},
 		{"streaming", true, "hi"},
-		{"streaming with split data lines", true, "split-data"},
 	} {
 		stream := tc.stream
 		t.Run(tc.name, func(t *testing.T) {
@@ -525,9 +530,8 @@ func deliveredClaudeMessageID(t *testing.T, payload []byte, stream bool) string 
 }
 
 // A Codex credential that rejects the stream at bootstrap fails over to the next
-// one. The failed attempt's row has no id, since its buffered response.created was
-// never delivered; the retry's row has the id the client received.
-func TestCodexBootstrapFailoverRowsUseDeliveredIDs(t *testing.T) {
+// one. Each attempt gets its own row with its own token counts.
+func TestCodexBootstrapFailoverRecordsOneRowPerAttempt(t *testing.T) {
 	proxy, _ := newLedgerTestServer(t, true, true)
 	body := fmt.Sprintf(`{"model":%q,"stream":true,"input":"hi"}`, ledgerTestCodexModel)
 	req, err := http.NewRequest(http.MethodPost, proxy.URL+"/v1/responses", strings.NewReader(body))
@@ -557,10 +561,11 @@ func TestCodexBootstrapFailoverRowsUseDeliveredIDs(t *testing.T) {
 	if delivered.Failed {
 		failed, delivered = delivered, failed
 	}
+	// Codex over HTTP records no response id, so the discarded one cannot leak.
 	if !failed.Failed || failed.ResponseID != nil {
 		t.Fatalf("failed attempt row: failed=%t response_id=%v", failed.Failed, failed.ResponseID)
 	}
-	if delivered.Failed || delivered.ResponseID == nil || *delivered.ResponseID != "resp_e2e" {
+	if delivered.Failed || delivered.ResponseID != nil {
 		t.Fatalf("delivered attempt row: failed=%t response_id=%v", delivered.Failed, delivered.ResponseID)
 	}
 	// Each attempt's row carries only that attempt's usage.

@@ -357,6 +357,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			var event bytes.Buffer
 			var upstreamMessageID string
 			upstreamCompleted := false
+			responseIDSet := false
 			flushEvent := func() bool {
 				if event.Len() == 0 {
 					return true
@@ -373,6 +374,12 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			for scanner.Scan() {
 				line := scanner.Bytes()
 				observeClaudeStreamLine(line, &upstreamMessageID, &upstreamCompleted)
+				if upstreamMessageID != "" && !responseIDSet {
+					// These events reach the Claude client unchanged, so the
+					// message id is client-visible.
+					reporter.SetResponseID(upstreamMessageID)
+					responseIDSet = true
+				}
 				helps.AppendAPIResponseChunk(ctx, e.cfg, line)
 				reporter.ObserveResponseModel(line)
 				streamUsage.ObserveClaudeStream(line)
