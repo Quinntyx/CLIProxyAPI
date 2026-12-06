@@ -9,7 +9,7 @@ import (
 
 // readResponsesWebsocketInput is the only downstream reader in duplex mode.
 // The bounded queue backpressures clients instead of retaining unlimited input.
-func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, resolveTurn func([]byte) *cliproxyexecutor.WebsocketTurn) <-chan cliproxyexecutor.WebsocketInput {
+func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) <-chan cliproxyexecutor.WebsocketInput {
 	input := make(chan cliproxyexecutor.WebsocketInput, 16)
 	go func() {
 		defer close(input)
@@ -23,7 +23,7 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc,
 				continue
 			}
 			select {
-			case input <- cliproxyexecutor.WebsocketInput{Payload: payload, Turn: resolveTurn(payload)}:
+			case input <- cliproxyexecutor.WebsocketInput{Payload: payload}:
 			case <-ctx.Done():
 				return
 			}

@@ -29,8 +29,9 @@ type modelRouteTarget struct {
 	// Model is the provider model id, carrying any requested thinking suffix.
 	Model  string
 	Params map[string]any
-	// TierRoute marks a target of the alias's "<alias>:<tier>" route.
-	TierRoute bool
+	// TierRoute is the tier whose "<alias>:<tier>" route this target belongs
+	// to, or "" for a base route target.
+	TierRoute string
 }
 
 // resolveModelRoute returns the ordered targets for a configured alias. A
@@ -65,19 +66,19 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 	targets := make([]modelRouteTarget, 0, len(route.Targets))
 	if tier := execOptions.speedTier.apply; tier != "" {
 		if tierRoute, okTier := h.Cfg.LookupModelRoute(servicetier.TierModel(alias, tier)); okTier {
-			targets = h.appendModelRouteTargets(targets, tierRoute, alias, suffix, true)
+			targets = h.appendModelRouteTargets(targets, tierRoute, alias, suffix, tier)
 		}
 	}
 	// The base route serves a request without a tier, a tier without its own
 	// route, and a tier route whose targets all failed. Every target owes the
 	// tier; each executor expresses what its upstream can, and an endpoint that
 	// is fast by itself, such as Inco's "<model>:fast", needs nothing more.
-	targets = h.appendModelRouteTargets(targets, route, alias, suffix, false)
+	targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
 	return targets, len(targets) > 0
 }
 
 // appendModelRouteTargets resolves one route's targets under the base alias.
-func (h *BaseAPIHandler) appendModelRouteTargets(targets []modelRouteTarget, route config.ModelRoute, alias, suffix string, tierRoute bool) []modelRouteTarget {
+func (h *BaseAPIHandler) appendModelRouteTargets(targets []modelRouteTarget, route config.ModelRoute, alias, suffix, tierRoute string) []modelRouteTarget {
 	for _, target := range route.Targets {
 		model := target.Model
 		if suffix != "" {
@@ -117,10 +118,17 @@ func (t *modelRouteTarget) options(execOptions modelExecutionOptions) modelExecu
 	return execOptions
 }
 
-// modelRouteBody removes client tier fields before a routed execution: route
-// targets such as Inco or OpenRouter reject unknown service_tier/speed values,
-// and a tier still owed upstream travels in execution metadata instead.
-func modelRouteBody(rawJSON []byte) []byte {
+// modelRouteBody removes client tier fields before a routed execution, since
+// targets such as Inco or OpenRouter reject unknown service_tier and speed
+// values, and a tier still owed upstream travels in execution metadata. A
+// Codex target keeps a non-tier service_tier such as "flex", which it accepts.
+func modelRouteBody(rawJSON []byte, provider string) []byte {
+	if provider == "codex" {
+		if value := gjson.GetBytes(rawJSON, "service_tier"); value.Exists() && servicetier.FromServiceTier(value.String()) == "" {
+			stripped, _ := sjson.DeleteBytes(rawJSON, "speed")
+			return stripped
+		}
+	}
 	return servicetier.StripBody(rawJSON)
 }
 
@@ -174,8 +182,8 @@ func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelR
 // logTierRouteFallback records that a speed tier's own route failed and the
 // request moves on to the base route, which may run at standard speed.
 func logTierRouteFallback(targets []modelRouteTarget, i int) {
-	if i > 0 && targets[i-1].TierRoute && !targets[i].TierRoute {
-		log.Infof("model route %s: speed tier route failed, falling back to the base route", targets[i].Alias)
+	if i > 0 && targets[i-1].TierRoute != "" && targets[i].TierRoute == "" {
+		log.Infof("model route %s: %s tier route failed, falling back to the base route", targets[i].Alias, targets[i-1].TierRoute)
 	}
 }
 

@@ -220,15 +220,19 @@ and whatever target they pick runs on the resolved model and tier.
 
 A routed model tries its `X:<tier>` route first and then the `X` route, which also
 serves a tier without its own route; falling back from a tier route is logged.
-Routed requests never carry the client's `service_tier` or `speed` to a target. Each
+Routed requests never carry the client's `speed`, or a `service_tier` that names a
+tier, to a target; a Codex target keeps a non-tier value such as `flex`. Each
 executor writes the tier in its upstream's form: Codex receives
 `service_tier: "priority"`, or `"ultrafast"` where its catalog lists it. Claude
-models with fast mode receive `speed: "fast"`; other Claude models get no added
-field, and a `service_tier` Anthropic does not accept is removed. OpenAI-compatible
+models with fast mode receive `speed: "fast"`; other Claude models keep only a
+`speed` a native Messages client sent itself. Without a tier, native Messages
+bodies go out as sent, and translated ones lose a `service_tier` Anthropic does not
+accept. OpenAI-compatible
 providers, including a fast endpoint such as Inco's, receive no tier fields from a
 route and the client's own fields on direct requests. Token counting drops the tier.
-On a Responses websocket each follow-up turn gets its own tier, and a turn whose
-tier has its own route moves off the open upstream connection. Responses, usage
+On a Responses websocket each follow-up turn is read with its own or its
+inherited model and gets its own tier; a turn that dispatches to a different route
+target than the open upstream connection is replayed. Responses, usage
 records and payload rules see the base model `X`; a payload rule for a tier route's
 traffic matches that route's target model. Usage records the client's
 `service_tier` value when it names the tier, otherwise the canonical tier (`fast`,

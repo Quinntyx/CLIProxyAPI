@@ -9,30 +9,49 @@ import (
 
 	"github.com/gorilla/websocket"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	core "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
 	"github.com/tidwall/gjson"
 )
 
-// Each create on a duplex session carries the tier the gateway resolved for
-// it: turning Fast off leaves the first turn's tier behind, a "<model>:fast"
-// slug turns it on, a tier routed elsewhere asks for replay, and an
-// unresolved frame (Home mode) goes out as sent.
+// testTurnResolver reads frames like the gateway, with one model route
+// "routed" whose Fast tier has its own route.
+func testTurnResolver(model string, payload []byte) *core.WebsocketTurn {
+	base, tier := servicetier.SplitModel(model)
+	if tier == "" {
+		tier = servicetier.FromBody(payload)
+	}
+	dispatch := base
+	if base == "routed" && tier != "" {
+		dispatch = servicetier.TierModel(base, tier)
+	}
+	return &core.WebsocketTurn{Model: base, DispatchModel: dispatch, SpeedTier: tier, ServiceTier: tier}
+}
+
+// Each create on a duplex session is read once its model is known, inherited
+// from the first request when the frame names none. It stays on the open
+// connection only when it dispatches to the same model, and carries its own
+// tier; without a gateway resolver (Home mode) frames go out as sent.
 func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 	cases := []struct {
 		name       string
+		first      string
 		firstTier  string
 		second     string
-		turn       *core.WebsocketTurn
-		wantModel  string
+		noResolver bool
 		wantTier   string
 		wantReplay bool
 	}{
-		{name: "fast off", firstTier: "fast", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"default","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", ServiceTier: "default"}, wantModel: "gpt-6-astra", wantTier: "default"},
-		{name: "slug on", second: `{"type":"response.create","model":"gpt-6-astra:fast","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", SpeedTier: "fast", ServiceTier: "fast"}, wantModel: "gpt-6-astra", wantTier: "priority"},
-		{name: "home passthrough", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"ultrafast","input":[{"role":"user","content":"turn 2"}]}`, wantModel: "gpt-6-astra", wantTier: "ultrafast"},
-		{name: "tier routed elsewhere", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"fast","input":[{"role":"user","content":"turn 2"}]}`, turn: &core.WebsocketTurn{Model: "gpt-6-astra", SpeedTier: "fast", Reroute: true}, wantReplay: true},
+		{name: "fast off", first: `{"model":"gpt-6-astra","service_tier":"priority"}`, firstTier: "fast", second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"default"}`, wantTier: "default"},
+		{name: "slug on", first: `{"model":"gpt-6-astra"}`, second: `{"type":"response.create","model":"gpt-6-astra:fast"}`, wantTier: "priority"},
+		{name: "model-less frame inherits the slug tier", first: `{"model":"gpt-6-astra:fast"}`, firstTier: "fast", second: `{"type":"response.create"}`, wantTier: "priority"},
+		{name: "tier routed elsewhere", first: `{"model":"routed"}`, second: `{"type":"response.create","model":"routed","service_tier":"fast"}`, wantReplay: true},
+		{name: "model-less tier routed elsewhere", first: `{"model":"routed"}`, second: `{"type":"response.create","service_tier":"fast"}`, wantReplay: true},
+		{name: "stays on the tier route", first: `{"model":"routed:fast"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed:fast"}`, wantTier: "priority"},
+		{name: "leaves the tier route", first: `{"model":"routed:fast"}`, firstTier: "fast", second: `{"type":"response.create","model":"routed"}`, wantReplay: true},
+		{name: "home passthrough", first: `{"model":"gpt-6-astra"}`, second: `{"type":"response.create","model":"gpt-6-astra","service_tier":"ultrafast"}`, noResolver: true, wantTier: "ultrafast"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -71,6 +90,9 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 			defer cancel()
 			input := make(chan core.WebsocketInput, 4)
 			ctx = core.WithWebsocketInput(core.WithDownstreamWebsocket(ctx), input)
+			if !tc.noResolver {
+				ctx = core.WithWebsocketTurnResolver(ctx, testTurnResolver)
+			}
 			exec := NewCodexWebsocketsExecutor(&config.Config{Codex: config.CodexConfig{ResponseSteering: true}})
 			exec.store = &codexWebsocketSessionStore{sessions: make(map[string]*codexWebsocketSession)}
 			auth := &cliproxyauth.Auth{ID: "duplex-speed-tier", Provider: "codex", Attributes: map[string]string{"api_key": "test-key", "base_url": server.URL, "websockets": "true"}}
@@ -78,11 +100,13 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 			if tc.firstTier != "" {
 				metadata[core.SpeedTierMetadataKey] = tc.firstTier
 			}
-			req := core.Request{Model: "gpt-6-astra", Payload: []byte(`{"model":"gpt-6-astra","input":[{"role":"user","content":"turn 1"}]}`)}
-			result, err := exec.ExecuteStream(ctx, auth, req, core.Options{SourceFormat: sdktranslator.FromString("codex"), Metadata: metadata})
+			first := []byte(tc.first[:len(tc.first)-1] + `,"input":[{"role":"user","content":"turn 1"}]}`)
+			req := core.Request{Model: "gpt-6-astra", Payload: first}
+			result, err := exec.ExecuteStream(ctx, auth, req, core.Options{SourceFormat: sdktranslator.FromString("codex"), OriginalRequest: first, Metadata: metadata})
 			if err != nil {
 				t.Fatal(err)
 			}
+			second := []byte(tc.second[:len(tc.second)-1] + `,"input":[{"role":"user","content":"turn 2"}]}`)
 			replayed := false
 			for chunk := range result.Chunks {
 				if chunk.Err != nil {
@@ -93,12 +117,12 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 					}
 					t.Fatal(chunk.Err)
 				}
-				id := gjson.GetBytes(chunk.Payload, "response.id").String()
 				if gjson.GetBytes(chunk.Payload, "type").String() != "response.completed" {
 					continue
 				}
+				id := gjson.GetBytes(chunk.Payload, "response.id").String()
 				if id == "resp-1" {
-					input <- core.WebsocketInput{Payload: []byte(tc.second), Turn: tc.turn}
+					input <- core.WebsocketInput{Payload: second}
 				}
 				if id == "resp-2" {
 					cancel()
@@ -107,22 +131,22 @@ func TestCodexDuplexFollowUpCarriesItsOwnSpeedTier(t *testing.T) {
 			}
 			if tc.wantReplay {
 				if !replayed {
-					t.Fatal("tier routed elsewhere did not ask for replay")
+					t.Fatal("turn for another dispatch target did not ask for replay")
 				}
 				select {
-				case second := <-secondFrame:
-					t.Fatalf("rerouted turn reached the open connection: %s", second)
+				case frame := <-secondFrame:
+					t.Fatalf("turn reached the open connection: %s", frame)
 				case <-time.After(200 * time.Millisecond):
 				}
 				return
 			}
 			select {
-			case second := <-secondFrame:
-				if got := gjson.GetBytes(second, "model").String(); got != tc.wantModel {
-					t.Fatalf("second model = %q, want %q", got, tc.wantModel)
+			case frame := <-secondFrame:
+				if got := gjson.GetBytes(frame, "model").String(); got != "gpt-6-astra" {
+					t.Fatalf("second model = %q, want gpt-6-astra", got)
 				}
-				if got := gjson.GetBytes(second, "service_tier").String(); got != tc.wantTier {
-					t.Fatalf("second service_tier = %q, want %q: %s", got, tc.wantTier, second)
+				if got := gjson.GetBytes(frame, "service_tier").String(); got != tc.wantTier {
+					t.Fatalf("second service_tier = %q, want %q: %s", got, tc.wantTier, frame)
 				}
 			case <-time.After(3 * time.Second):
 				t.Fatal("second create never reached upstream")

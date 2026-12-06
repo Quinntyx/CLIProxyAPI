@@ -58,9 +58,8 @@ func (h *BaseAPIHandler) executeWithAuthManagerFormats(ctx context.Context, entr
 		routeDecision = h.applyModelRouter(ctx, entryProtocol, requestedModel, rawJSON, false, execOptions)
 		if routeDecision == (modelRouteDecision{}) {
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
-				routedBody := modelRouteBody(rawJSON)
 				return h.executeModelRoute(ctx, targets, func(target modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage) {
-					return h.executeWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, routedBody, alt, allowImageModel, target.options(execOptions))
+					return h.executeWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, modelRouteBody(rawJSON, target.Provider), alt, allowImageModel, target.options(execOptions))
 				})
 			}
 		}
@@ -156,9 +155,8 @@ func (h *BaseAPIHandler) executeCountWithAuthManager(ctx context.Context, handle
 		routeDecision = h.applyModelRouter(ctx, handlerType, requestedModel, rawJSON, false, execOptions)
 		if routeDecision == (modelRouteDecision{}) {
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
-				routedBody := modelRouteBody(rawJSON)
 				return h.executeModelRoute(ctx, targets, func(target modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage) {
-					return h.executeCountWithAuthManager(ctx, handlerType, target.Model, routedBody, alt, target.options(execOptions))
+					return h.executeCountWithAuthManager(ctx, handlerType, target.Model, modelRouteBody(rawJSON, target.Provider), alt, target.options(execOptions))
 				})
 			}
 		}

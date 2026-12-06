@@ -13,8 +13,7 @@ import (
 
 // requestSpeedTier is the canonical speed tier of one inference request.
 type requestSpeedTier struct {
-	// apply is the tier the executor still has to express upstream. A model
-	// route target that belongs to the tier's own route clears it.
+	// apply is the tier executors express upstream where they can.
 	apply string
 	// usage is the service tier recorded for usage: the client's service_tier
 	// value when it names the resolved tier or no tier was resolved, otherwise
@@ -54,21 +53,23 @@ func (h *BaseAPIHandler) SpeedTierDispatchModel(modelName string, rawJSON []byte
 	return base
 }
 
-// ResolveWebsocketTurn reads one follow-up websocket frame the way execution
-// reads a request, for executors that send it on an open connection. It
-// returns nil in Home mode, where frames pass through as sent.
-func (h *BaseAPIHandler) ResolveWebsocketTurn(payload []byte) *coreexecutor.WebsocketTurn {
+// WebsocketTurnResolver returns the reader executors use for follow-up frames
+// on an open upstream connection, or nil in Home mode, where frames pass
+// through as sent.
+func (h *BaseAPIHandler) WebsocketTurnResolver() coreexecutor.WebsocketTurnResolver {
 	if h != nil && h.AuthManager != nil && h.AuthManager.HomeEnabled() {
 		return nil
 	}
-	model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
+	return h.resolveWebsocketTurn
+}
+
+func (h *BaseAPIHandler) resolveWebsocketTurn(model string, payload []byte) *coreexecutor.WebsocketTurn {
 	base, tier := h.resolveSpeedTier(model, payload)
-	return &coreexecutor.WebsocketTurn{
-		Model:       base,
-		SpeedTier:   tier.apply,
-		ServiceTier: tier.usage,
-		Reroute:     h.speedTierRouteModel(base, tier.apply) != "",
+	dispatch := h.speedTierRouteModel(base, tier.apply)
+	if dispatch == "" {
+		dispatch = base
 	}
+	return &coreexecutor.WebsocketTurn{Model: base, DispatchModel: dispatch, SpeedTier: tier.apply, ServiceTier: tier.usage}
 }
 
 // speedTierRouteModel returns the "<base>:<tier>" route alias a tier
@@ -77,9 +78,12 @@ func (h *BaseAPIHandler) speedTierRouteModel(base, tier string) string {
 	if tier == "" || h == nil || h.Cfg == nil {
 		return ""
 	}
-	name := strings.TrimSpace(thinking.ParseSuffix(base).ModelName)
-	if _, baseRouted := h.Cfg.LookupModelRoute(name); !baseRouted {
-		return ""
+	name := strings.TrimSpace(base)
+	if _, exact := h.Cfg.LookupModelRoute(name); !exact {
+		name = strings.TrimSpace(thinking.ParseSuffix(base).ModelName)
+		if _, baseRouted := h.Cfg.LookupModelRoute(name); !baseRouted {
+			return ""
+		}
 	}
 	tierModel := servicetier.TierModel(name, tier)
 	if _, routed := h.Cfg.LookupModelRoute(tierModel); !routed {
@@ -105,9 +109,21 @@ func (h *BaseAPIHandler) slugNamesSpeedTier(model, base string) bool {
 	name := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
 	if h != nil && h.Cfg != nil {
 		if _, routed := h.Cfg.LookupModelRoute(name); routed {
-			_, baseRouted := h.Cfg.LookupModelRoute(strings.TrimSpace(thinking.ParseSuffix(base).ModelName))
-			return baseRouted
+			return h.isModelRoute(base)
 		}
 	}
 	return len(util.GetProviderName(name)) == 0
+}
+
+// isModelRoute reports whether model names a route alias, exactly or below a
+// thinking suffix, the way resolveModelRoute looks it up.
+func (h *BaseAPIHandler) isModelRoute(model string) bool {
+	if h == nil || h.Cfg == nil {
+		return false
+	}
+	if _, ok := h.Cfg.LookupModelRoute(strings.TrimSpace(model)); ok {
+		return true
+	}
+	_, ok := h.Cfg.LookupModelRoute(strings.TrimSpace(thinking.ParseSuffix(model).ModelName))
+	return ok
 }

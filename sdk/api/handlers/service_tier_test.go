@@ -122,31 +122,45 @@ func TestSpeedTierReachesIncoFastEndpointEndToEnd(t *testing.T) {
 }
 
 // Follow-up websocket frames are read the way execution reads a request, and
-// a tier that dispatches to its own route is marked for rerouting.
-func TestResolveWebsocketTurn(t *testing.T) {
+// a tier with its own route dispatches to that route.
+func TestWebsocketTurnResolver(t *testing.T) {
 	alpha := &routeTestExecutor{execute: okBody}
 	beta := &routeTestExecutor{execute: okBody}
 	f := newRouteFixture(t, alpha, beta, testRoutes)
+	resolve := f.handler.WebsocketTurnResolver()
 
 	cases := []struct {
 		name    string
+		model   string
 		payload string
 		want    coreexecutor.WebsocketTurn
 	}{
-		{name: "plain", payload: `{"model":"glm-5.3-flash","service_tier":"flex"}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", ServiceTier: "flex"}},
-		{name: "native slug", payload: `{"model":"glm-5.3-flash:fast"}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", SpeedTier: "fast", ServiceTier: "fast"}},
-		{name: "routed tier", payload: `{"model":"my-custom-model","service_tier":"priority"}`, want: coreexecutor.WebsocketTurn{Model: "my-custom-model", SpeedTier: "fast", ServiceTier: "priority", Reroute: true}},
-		{name: "no model", payload: `{"service_tier":"default"}`, want: coreexecutor.WebsocketTurn{ServiceTier: "default"}},
+		{name: "plain", model: "glm-5.3-flash", payload: `{"service_tier":"flex"}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", DispatchModel: "glm-5.3-flash", ServiceTier: "flex"}},
+		{name: "native slug", model: "glm-5.3-flash:fast", payload: `{}`, want: coreexecutor.WebsocketTurn{Model: "glm-5.3-flash", DispatchModel: "glm-5.3-flash", SpeedTier: "fast", ServiceTier: "fast"}},
+		{name: "routed tier", model: "my-custom-model", payload: `{"service_tier":"priority"}`, want: coreexecutor.WebsocketTurn{Model: "my-custom-model", DispatchModel: "my-custom-model:fast", SpeedTier: "fast", ServiceTier: "priority"}},
+		{name: "routed slug", model: "my-custom-model:fast", payload: `{}`, want: coreexecutor.WebsocketTurn{Model: "my-custom-model", DispatchModel: "my-custom-model:fast", SpeedTier: "fast", ServiceTier: "fast"}},
 	}
 	for _, tc := range cases {
-		if got := f.handler.ResolveWebsocketTurn([]byte(tc.payload)); got == nil || *got != tc.want {
+		if got := resolve(tc.model, []byte(tc.payload)); got == nil || *got != tc.want {
 			t.Fatalf("%s: turn = %+v, want %+v", tc.name, got, tc.want)
 		}
 	}
 	if got := f.handler.SpeedTierDispatchModel("my-custom-model", []byte(`{"speed":"fast"}`)); got != "my-custom-model:fast" {
 		t.Fatalf("dispatch model = %q, want the tier route", got)
 	}
-	if got := f.handler.SpeedTierDispatchModel("glm-5.3-flash:fast", nil); got != "glm-5.3-flash" {
-		t.Fatalf("dispatch model = %q, want the base model", got)
+}
+
+// Routed bodies lose tier-naming fields; a Codex target keeps a non-tier
+// service_tier such as flex, which it accepts.
+func TestModelRouteBodyKeepsCodexFlex(t *testing.T) {
+	body := []byte(`{"model":"X","service_tier":"flex","speed":"fast"}`)
+	if got := string(modelRouteBody(body, "codex")); got != `{"model":"X","service_tier":"flex"}` {
+		t.Fatalf("codex body = %s", got)
+	}
+	if got := string(modelRouteBody(body, "openai-compatible-inco")); got != `{"model":"X"}` {
+		t.Fatalf("inco body = %s", got)
+	}
+	if got := string(modelRouteBody([]byte(`{"model":"X","service_tier":"priority"}`), "codex")); got != `{"model":"X"}` {
+		t.Fatalf("codex tier body = %s", got)
 	}
 }

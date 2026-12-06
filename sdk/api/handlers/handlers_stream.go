@@ -312,9 +312,8 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 		}
 		if routeDecision == (modelRouteDecision{}) {
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
-				routedBody := modelRouteBody(rawJSON)
 				return h.streamModelRoute(ctx, targets, func(target modelRouteTarget) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
-					return h.executeStreamWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, routedBody, alt, allowImageModel, target.options(execOptions))
+					return h.executeStreamWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, modelRouteBody(rawJSON, target.Provider), alt, allowImageModel, target.options(execOptions))
 				})
 			}
 		}

@@ -55,6 +55,15 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	var unacknowledgedSteers []string
 	acceptedSteers := make(map[string]string)
 	current := initial
+	resolveTurn := cliproxyexecutor.WebsocketTurnResolverFromContext(ctx)
+	initialModel := strings.TrimSpace(gjson.GetBytes(initial.originalPayload, "model").String())
+	if initialModel == "" {
+		initialModel = req.Model
+	}
+	var initialTurn *cliproxyexecutor.WebsocketTurn
+	if resolveTurn != nil {
+		initialTurn = resolveTurn(initialModel, initial.originalPayload)
+	}
 	responseID := ""
 	responseSettings := make(map[string]*codexWebsocketPrepared)
 	steeringSettings := make(map[string]*codexWebsocketPrepared)
@@ -100,7 +109,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	// request may retry on another credential using the same input channel.
 	inputReady := make(chan struct{})
 	writerDone := make(chan struct{})
-	var pendingCreates []cliproxyexecutor.WebsocketInput
+	var pendingCreates [][]byte
 	readyForCreate := func() bool {
 		metadataMu.Lock()
 		defer metadataMu.Unlock()
@@ -137,7 +146,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return false
 			}
 		}
-		processCreatePayload := func(payload []byte, turn *cliproxyexecutor.WebsocketTurn) bool {
+		processCreatePayload := func(payload []byte) bool {
 			metadataMu.Lock()
 			isAppend := gjson.GetBytes(payload, "type").String() == "response.append"
 			prevID := strings.TrimSpace(gjson.GetBytes(payload, "previous_response_id").String())
@@ -153,18 +162,24 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				}
 				return true
 			}
-			// The gateway resolved this frame's own model and tier. A tier that
-			// dispatches to another route target cannot use this connection.
-			if turn != nil && turn.Reroute {
-				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
-				return false
-			}
 			model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-			if turn != nil && turn.Model != "" && turn.Model != model {
-				model = turn.Model
-				payload, _ = sjson.SetBytes(payload, "model", model)
-			}
-			if model != "" && model != req.Model && model != initial.requestedModel && model != gjson.GetBytes(initial.originalPayload, "model").String() {
+			// The gateway reads the turn once its model is known, inherited from
+			// the first request when the frame names none. The connection serves
+			// it only when both dispatch to the same model; otherwise the turn,
+			// such as one whose tier has its own route, is replayed.
+			var turn *cliproxyexecutor.WebsocketTurn
+			if resolveTurn != nil {
+				turnModel := model
+				if turnModel == "" {
+					turnModel = initialModel
+				}
+				turn = resolveTurn(turnModel, payload)
+				if turn.DispatchModel != initialTurn.DispatchModel {
+					fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
+					return false
+				}
+				model = ""
+			} else if model != "" && model != req.Model && model != initialModel {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
 			}
@@ -245,7 +260,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			for len(pendingCreates) > 0 && readyForCreate() {
 				item := pendingCreates[0]
 				pendingCreates = pendingCreates[1:]
-				if !processCreatePayload(item.Payload, item.Turn) {
+				if !processCreatePayload(item) {
 					return false
 				}
 			}
@@ -333,7 +348,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 
 				case "response.create", "response.append":
 					if len(pendingCreates) == 0 && readyForCreate() {
-						if !processCreatePayload(payload, message.Turn) {
+						if !processCreatePayload(payload) {
 							return
 						}
 					} else {
@@ -341,7 +356,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 							fail(fmt.Errorf("too many outstanding response.create requests"))
 							return
 						}
-						pendingCreates = append(pendingCreates, cliproxyexecutor.WebsocketInput{Payload: payload, Turn: message.Turn})
+						pendingCreates = append(pendingCreates, payload)
 					}
 					continue
 

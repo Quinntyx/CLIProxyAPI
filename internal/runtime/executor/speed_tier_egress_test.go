@@ -173,18 +173,25 @@ func TestClaudeCountTokensDropsSpeedTier(t *testing.T) {
 	}
 }
 
-// On a Claude model outside Anthropic's fast-mode list, a speed field the
-// client sent itself passes through for the upstream to judge, while a
-// service_tier Anthropic does not accept is always removed.
-func TestClaudeExecutorKeepsClientSpeedAndDropsForeignServiceTier(t *testing.T) {
+// The Claude body follows the resolved tier: a speed field a native Messages
+// client sent itself passes through on a model outside Anthropic's fast-mode
+// list, a translated tier does not, a contradicting service_tier gives way,
+// and without a tier only a translated foreign service_tier is removed.
+func TestClaudeExecutorReconcilesTierFields(t *testing.T) {
 	cases := []struct {
-		name      string
-		tier      string
-		payload   string
-		wantSpeed bool
+		name        string
+		source      sdktranslator.Format
+		model       string
+		tier        string
+		payload     string
+		wantSpeed   bool
+		wantService string
 	}{
-		{name: "client speed on unlisted model", tier: "fast", payload: `{"model":"claude-new-model","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"hi"}]}`, wantSpeed: true},
-		{name: "flex without a tier", payload: `{"model":"claude-new-model","max_tokens":16,"service_tier":"flex","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "client speed on unlisted model", source: sdktranslator.FormatClaude, model: "claude-new-model", tier: "fast", payload: `{"model":"claude-new-model","max_tokens":16,"speed":"fast","messages":[{"role":"user","content":"hi"}]}`, wantSpeed: true},
+		{name: "translated priority on unlisted model", source: sdktranslator.FormatOpenAIResponse, model: "claude-sonnet-4-6", tier: "fast", payload: `{"model":"claude-sonnet-4-6","service_tier":"priority","input":"hi"}`},
+		{name: "slug wins over standard_only", source: sdktranslator.FormatClaude, model: "claude-opus-5", tier: "fast", payload: `{"model":"claude-opus-5","max_tokens":16,"service_tier":"standard_only","messages":[{"role":"user","content":"hi"}]}`, wantSpeed: true},
+		{name: "translated flex without a tier", source: sdktranslator.FormatOpenAI, model: "claude-new-model", payload: `{"model":"claude-new-model","service_tier":"flex","messages":[{"role":"user","content":"hi"}]}`},
+		{name: "native body without a tier goes out as sent", source: sdktranslator.FormatClaude, model: "claude-new-model", payload: `{"model":"claude-new-model","max_tokens":16,"service_tier":"auto","messages":[{"role":"user","content":"hi"}]}`, wantService: "auto"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -199,18 +206,19 @@ func TestClaudeExecutorKeepsClientSpeedAndDropsForeignServiceTier(t *testing.T) 
 				}, nil
 			})
 			ctx := context.WithValue(context.Background(), "cliproxy.roundtripper", http.RoundTripper(transport))
-			auth := &cliproxyauth.Auth{ID: "claude-passthrough", Attributes: map[string]string{"api_key": "sk-ant-api03-passthrough"}}
-			opts := speedTierOptions(sdktranslator.FormatClaude, tc.tier, false)
-			opts.ResponseFormat = sdktranslator.FormatClaude
-			_, _ = NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: "claude-new-model", Payload: []byte(tc.payload)}, opts)
+			auth := &cliproxyauth.Auth{ID: "claude-reconcile", Attributes: map[string]string{"api_key": "sk-ant-api03-reconcile"}}
+			opts := speedTierOptions(tc.source, tc.tier, false)
+			opts.ResponseFormat = tc.source
+			opts.OriginalRequest = []byte(tc.payload)
+			_, _ = NewClaudeExecutor(&config.Config{}).Execute(ctx, auth, cliproxyexecutor.Request{Model: tc.model, Payload: []byte(tc.payload)}, opts)
 			if len(body) == 0 {
 				t.Fatal("request never reached upstream")
 			}
-			if gjson.GetBytes(body, "speed").Exists() != tc.wantSpeed {
-				t.Fatalf("speed present = %v, want %v: %s", gjson.GetBytes(body, "speed").Exists(), tc.wantSpeed, body)
+			if (gjson.GetBytes(body, "speed").String() == "fast") != tc.wantSpeed {
+				t.Fatalf("speed fast = %v, want %v: %s", !tc.wantSpeed, tc.wantSpeed, body)
 			}
-			if gjson.GetBytes(body, "service_tier").Exists() {
-				t.Fatalf("foreign service_tier reached Claude: %s", body)
+			if got := gjson.GetBytes(body, "service_tier").String(); got != tc.wantService {
+				t.Fatalf("service_tier = %q, want %q: %s", got, tc.wantService, body)
 			}
 		})
 	}
