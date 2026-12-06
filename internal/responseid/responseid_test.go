@@ -295,3 +295,11 @@ func TestLongAndObjectlessIDs(t *testing.T) {
 		t.Fatal("Clean")
 	}
 }
+
+func TestResponsesCompactionID(t *testing.T) {
+	ctx := WithCapture(context.Background())
+	Deliver(ctx, "openai-response", []byte(`{"id":"resp_compact","object":"response.compaction","usage":{"input_tokens":1}}`))
+	if got := Current(ctx); got != "resp_compact" {
+		t.Fatalf("compaction id = %q", got)
+	}
+}

@@ -99,6 +99,14 @@ func Current() (*Store, string) {
 	return store, storeDir
 }
 
+// State returns the open store and whether request-ledger.enabled is set, read
+// together so a concurrent reload cannot mix two configurations.
+func State() (*Store, bool) {
+	stateMu.RLock()
+	defer stateMu.RUnlock()
+	return store, enabled
+}
+
 // Enabled reports whether request-ledger.enabled is set.
 func Enabled() bool {
 	stateMu.RLock()

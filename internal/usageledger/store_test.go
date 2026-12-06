@@ -480,3 +480,11 @@ func TestSnapshotSurvivesConcurrentPrune(t *testing.T) {
 		t.Fatalf("oldest = %d, %v", oldest, errOldest)
 	}
 }
+
+func TestOpenCreatesMissingParents(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "state", "cli-proxy-api", "usage-ledger")
+	store := openTestStore(t, dir, 30, newTestClock())
+	if seq := appendTagged(t, store, "t"); seq != 1 {
+		t.Fatalf("seq = %d", seq)
+	}
+}

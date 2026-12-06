@@ -377,8 +377,9 @@ func idFromJSON(format string, data []byte) string {
 			id = gjson.GetBytes(data, "id")
 		}
 	case formatOpenAIResponses:
-		// A response body, or any response.* event, which embeds the response object.
-		if gjson.GetBytes(data, "object").String() == "response" {
+		// A response or compaction body, or any response.* event, which embeds the
+		// response object.
+		if object := gjson.GetBytes(data, "object").String(); object == "response" || object == "response.compaction" {
 			id = gjson.GetBytes(data, "id")
 		} else if strings.HasPrefix(gjson.GetBytes(data, "type").String(), "response.") {
 			id = gjson.GetBytes(data, "response.id")

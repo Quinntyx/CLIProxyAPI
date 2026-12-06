@@ -38,7 +38,8 @@ const (
 	markInterval = 256
 )
 
-var errClosed = errors.New("usage ledger: store is closed")
+// ErrClosed is returned by a store that a reload or shutdown has closed.
+var ErrClosed = errors.New("usage ledger: store is closed")
 
 // Store is an append-only ledger: one JSONL file per UTC day of commit plus a
 // metadata file holding the ledger id and the highest seq ever pruned.
@@ -61,6 +62,10 @@ type Store struct {
 	stopPrune chan struct{}
 	lock      *os.File
 	closed    bool
+	// broken holds the error of a failed write that could not be rolled back.
+	// The file then extends past its committed rows, so appends stop until the
+	// store is reopened, which drops or keeps that row by what reached the disk.
+	broken error
 }
 
 type ledgerMeta struct {
@@ -87,8 +92,6 @@ type dayFile struct {
 	rows       int
 	size       int64
 	marks      []checkpoint
-	// torn reports a partial line at the end that could not be truncated.
-	torn bool
 }
 
 type checkpoint struct {
@@ -103,8 +106,8 @@ func Open(dir string, retentionDays int, now func() time.Time) (*Store, error) {
 	if now == nil {
 		now = time.Now
 	}
-	if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
-		return nil, fmt.Errorf("usage ledger: create %s: %w", dir, errMkdir)
+	if errMkdir := makeDurableDir(dir); errMkdir != nil {
+		return nil, errMkdir
 	}
 	lock, errLock := lockDir(dir)
 	if errLock != nil {
@@ -185,7 +188,10 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return 0, errClosed
+		return 0, ErrClosed
+	}
+	if s.broken != nil {
+		return 0, s.broken
 	}
 	now := s.now()
 	file, errFile := s.activeFile(now)
@@ -201,9 +207,6 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 		return 0, fmt.Errorf("usage ledger: encode row: %w", errMarshal)
 	}
 	line = append(line, '\n')
-	if file.torn {
-		line = append([]byte{'\n'}, line...)
-	}
 	offset := file.size
 	n, errWrite := s.active.Write(line)
 	if errWrite == nil && n < len(line) {
@@ -220,24 +223,18 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 		return 0, fmt.Errorf("usage ledger: append to %s: %w", file.path, errWrite)
 	}
 	file.size += int64(n)
-	if file.torn {
-		offset++
-		file.torn = false
-	}
 	file.addRow(row.Seq, committedMs, offset)
 	s.lastCommit = committedMs
 	return row.Seq, nil
 }
 
-// discardTail removes a partial line so the next row starts on a line boundary.
-// When truncation fails the next row starts with a newline instead; the partial
-// line holds a consumed seq, so it can never collide with a later row.
+// discardTail removes a partial or unsynced line. Reads stop at file.size, so the
+// line is never served; when truncation fails the store stops appending, because
+// the next row would follow bytes that may or may not survive a crash.
 func (s *Store) discardTail(file *dayFile, offset int64, written int) {
 	if errTruncate := s.active.Truncate(offset); errTruncate != nil {
-		log.WithError(errTruncate).Errorf("usage ledger: could not discard a partial row in %s", file.path)
-		file.size = offset + int64(written)
-		file.torn = true
-		return
+		log.WithError(errTruncate).Errorf("usage ledger: could not discard a failed row in %s; appends stop until restart", file.path)
+		s.broken = fmt.Errorf("usage ledger: %s holds a row that could not be discarded: %w", file.path, errTruncate)
 	}
 	file.size = offset
 }
@@ -311,7 +308,7 @@ func (s *Store) snapshot(after uint64) ([]snapshotFile, int64, Page, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, 0, Page{}, errClosed
+		return nil, 0, Page{}, ErrClosed
 	}
 	now := s.now()
 	s.prune(now)
@@ -560,6 +557,30 @@ func (s *Store) writeMeta(meta ledgerMeta) error {
 		return fmt.Errorf("usage ledger: write metadata: %w", errWrite)
 	}
 	return syncDir(s.dir)
+}
+
+// makeDurableDir creates dir and any missing parents, syncing each new entry's
+// parent so the ledger cannot vanish in a crash after its rows were served.
+func makeDurableDir(dir string) error {
+	var created []string
+	for p := filepath.Clean(dir); ; p = filepath.Dir(p) {
+		if _, errStat := os.Stat(p); !errors.Is(errStat, os.ErrNotExist) {
+			break
+		}
+		created = append(created, p)
+		if filepath.Dir(p) == p {
+			break
+		}
+	}
+	if errMkdir := os.MkdirAll(dir, 0o700); errMkdir != nil {
+		return fmt.Errorf("usage ledger: create %s: %w", dir, errMkdir)
+	}
+	for _, p := range created {
+		if errSync := syncDir(filepath.Dir(p)); errSync != nil {
+			return errSync
+		}
+	}
+	return nil
 }
 
 // syncDir makes a new or renamed entry in dir durable. Windows cannot sync a

@@ -1,6 +1,7 @@
 package management
 
 import (
+	"errors"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,7 +19,8 @@ const (
 
 // GetUsageRequestsV8 pages through the request ledger without consuming it.
 func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
-	if !usageledger.Enabled() {
+	store, enabled := usageledger.State()
+	if !enabled {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request_ledger_disabled"})
 		return
 	}
@@ -27,18 +29,30 @@ func (h *Handler) GetUsageRequestsV8(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid_query"})
 		return
 	}
-	store, _ := usageledger.Current()
-	if store == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "request_ledger_unavailable"})
-		return
+	page, errQuery := queryLedger(store, after, limit, tagPrefix)
+	if errors.Is(errQuery, usageledger.ErrClosed) {
+		// A reload closed the store mid-request; answer from the new configuration.
+		if store, enabled = usageledger.State(); !enabled {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "request_ledger_disabled"})
+			return
+		}
+		page, errQuery = queryLedger(store, after, limit, tagPrefix)
 	}
-	page, errQuery := store.Query(after, limit, tagPrefix)
 	if errQuery != nil {
 		log.WithError(errQuery).Error("usage ledger: query failed")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "request_ledger_unavailable"})
 		return
 	}
 	c.JSON(http.StatusOK, page)
+}
+
+var errLedgerUnavailable = errors.New("usage ledger: store unavailable")
+
+func queryLedger(store *usageledger.Store, after uint64, limit int, tagPrefix string) (usageledger.Page, error) {
+	if store == nil {
+		return usageledger.Page{}, errLedgerUnavailable
+	}
+	return store.Query(after, limit, tagPrefix)
 }
 
 // parseUsageRequestsQuery validates after, limit and tag_prefix; each may appear at
