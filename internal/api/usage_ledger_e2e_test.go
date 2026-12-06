@@ -130,6 +130,8 @@ func newLedgerTestServer(t *testing.T, enabled bool, overloadedCodex ...bool) (*
 	forwardTag := func(attrs map[string]string) map[string]string {
 		attrs["header:X-Usage-Tag"] = "$X-Usage-Tag"
 		attrs["header:X-Echo-Tag"] = "$X-Usage-Tag"
+		// The agent headers are recorded but stay on the request.
+		attrs["header:X-Echo-Agent"] = "$X-Claude-Code-Agent-Id"
 		return attrs
 	}
 	auths := []*auth.Auth{
@@ -170,6 +172,12 @@ func postClaudeMessage(t *testing.T, proxy *httptest.Server, stream bool) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Usage-Tag", ledgerTestTag)
 	req.Header.Set("X-Claude-Code-Agent-Id", "agent-e2e")
+	// "main" means no parent; the streaming call names a real one.
+	parent := "main"
+	if stream {
+		parent = "parent-e2e"
+	}
+	req.Header.Set("X-Claude-Code-Parent-Agent-Id", parent)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -277,6 +285,9 @@ func TestUsageTagIsStrippedAndLedgerRecordsClientResponseIDs(t *testing.T) {
 				t.Errorf("upstream request %d received the usage tag in %s", i, key)
 			}
 		}
+		if i < 2 && headers.Get("X-Echo-Agent") != "agent-e2e" {
+			t.Errorf("upstream request %d: agent id header did not survive ingress: %q", i, headers.Get("X-Echo-Agent"))
+		}
 	}
 
 	page := waitForLedgerRows(t, proxy, 3)
@@ -291,6 +302,16 @@ func TestUsageTagIsStrippedAndLedgerRecordsClientResponseIDs(t *testing.T) {
 		responseIDs[*row.ResponseID] = true
 		if *row.Provider == "claude" && (row.AgentID == nil || *row.AgentID != "agent-e2e") {
 			t.Fatalf("claude row lost agent id: %+v", row)
+		}
+		switch *row.ResponseID {
+		case "msg_e2e_json":
+			if row.ParentAgentID != nil {
+				t.Fatalf("parent \"main\" recorded as %q", *row.ParentAgentID)
+			}
+		case "msg_e2e_stream":
+			if row.ParentAgentID == nil || *row.ParentAgentID != "parent-e2e" {
+				t.Fatalf("stream row parent agent id = %v", row.ParentAgentID)
+			}
 		}
 	}
 	for _, id := range []string{"msg_e2e_json", "msg_e2e_stream", "resp_e2e"} {

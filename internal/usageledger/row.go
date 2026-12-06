@@ -32,7 +32,9 @@ type Row struct {
 	Tokens              Tokens  `json:"tokens"`
 }
 
-// Tokens is the non-overlapping v2 token breakdown in wire form.
+// Tokens is the v2 token breakdown in wire form. input_uncached, cache_read,
+// cache_write, output and unclassified do not overlap; output is all output
+// tokens, and reasoning is the part of output spent on reasoning.
 type Tokens struct {
 	Quality       string `json:"quality"`
 	InputUncached int64  `json:"input_uncached"`

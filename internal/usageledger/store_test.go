@@ -561,7 +561,7 @@ func TestPartialWriteIsDiscardedAndAppendsContinue(t *testing.T) {
 	}
 }
 
-func TestFailedSyncStopsAppendsAndIsNeverServed(t *testing.T) {
+func TestFailedSyncDiscardsTheRowAndAppendsContinue(t *testing.T) {
 	fault := withFaultyFiles(t)
 	dir := t.TempDir()
 	clock := newTestClock()
@@ -571,24 +571,22 @@ func TestFailedSyncStopsAppendsAndIsNeverServed(t *testing.T) {
 	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
 		t.Fatal("append with a failed sync succeeded")
 	}
-	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
-		t.Fatal("append after a failed sync succeeded")
-	}
-	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1}) {
-		t.Fatalf("unsynced row served: %v", seqs)
+	next := appendTagged(t, store, "t")
+	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1, 3}) || next != 3 {
+		t.Fatalf("seqs = %v next = %d", seqs, next)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatal(err)
 	}
-	// The row reached the file, so reopening finds it under its own seq; no
-	// reader saw seq 2 before, and the next row follows it.
 	reopened := openTestStore(t, dir, 30, clock)
-	if next := appendTagged(t, reopened, "t"); next != 3 {
-		t.Fatalf("seq after reopen = %d, want 3", next)
+	if _, seqs := querySeqs(t, reopened, 0, 10, ""); !equalSeqs(seqs, []uint64{1, 3}) {
+		t.Fatalf("seqs after reopen = %v", seqs)
 	}
 }
 
-func TestFailedRollbackStopsAppends(t *testing.T) {
+// A failed row that cannot be truncated away is rescanned before the next row,
+// so recording resumes without a restart.
+func TestFailedRollbackIsRepairedOnTheNextAppend(t *testing.T) {
 	fault := withFaultyFiles(t)
 	store := openTestStore(t, t.TempDir(), 30, newTestClock())
 	appendTagged(t, store, "t")
@@ -596,10 +594,28 @@ func TestFailedRollbackStopsAppends(t *testing.T) {
 	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
 		t.Fatal("append with a failed write succeeded")
 	}
-	if _, err := store.AppendRecord(coreusage.Record{UsageTag: "t"}); err == nil {
-		t.Fatal("append after a failed rollback succeeded")
-	}
 	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1}) {
-		t.Fatalf("seqs = %v", seqs)
+		t.Fatalf("partial row served: %v", seqs)
+	}
+	// The torn line is truncated by the rescan and its seq stays consumed.
+	next := appendTagged(t, store, "t")
+	if _, seqs := querySeqs(t, store, 0, 10, ""); !equalSeqs(seqs, []uint64{1, 3}) || next != 3 {
+		t.Fatalf("seqs = %v next = %d", seqs, next)
+	}
+}
+
+func TestTokensUseTheV2BreakdownPerProvider(t *testing.T) {
+	detail := coreusage.Detail{InputTokens: 1000, OutputTokens: 950, ReasoningTokens: 400, CacheReadTokens: 600, CacheCreationTokens: 100}
+	// output is all output tokens and includes reasoning; providers differ in
+	// whether their raw output and input counts already include it and the cache.
+	for provider, want := range map[string]Tokens{
+		"claude": {Quality: "complete", InputUncached: 1000, CacheRead: 600, CacheWrite: 100, Output: 1350, Reasoning: 400},
+		"gemini": {Quality: "complete", InputUncached: 300, CacheRead: 600, CacheWrite: 100, Output: 1350, Reasoning: 400},
+		"codex":  {Quality: "complete", InputUncached: 300, CacheRead: 600, CacheWrite: 100, Output: 950, Reasoning: 400},
+	} {
+		row := rowFromRecord(coreusage.Record{Provider: provider, Detail: detail}, time.Now(), time.Time{})
+		if row.Tokens != want {
+			t.Fatalf("%s tokens = %+v, want %+v", provider, row.Tokens, want)
+		}
 	}
 }

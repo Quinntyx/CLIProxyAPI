@@ -63,9 +63,8 @@ type Store struct {
 	stopPrune chan struct{}
 	lock      *os.File
 	closed    bool
-	// broken holds the error that left the active file in an unknown state: a
-	// failed fsync, or a failed write that could not be rolled back. Appends stop
-	// until the store is reopened.
+	// broken holds the error of a failed row that could not be discarded durably.
+	// The next append first rescans the active file from disk.
 	broken error
 }
 
@@ -194,9 +193,9 @@ func (s *Store) SetRetentionDays(days int) {
 // seq.
 //
 // A row is committed once its fsync succeeds, and only committed rows are ever
-// read. A row whose append failed was never read: after a crash it may or may not
-// be on disk, and its seq is reused only when it is not, so no reader can miss a
-// row or see a seq twice.
+// read. A failed row is truncated away and the truncation synced. A failed row
+// was never read: after a crash or a rescan it may or may not be on disk, and its
+// seq is reused only when it is not, so no reader can miss a row or see a seq twice.
 func (s *Store) AppendRecord(record coreusage.Record) (uint64, error) {
 	return s.append(record, time.Time{})
 }
@@ -209,7 +208,9 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 		return 0, ErrClosed
 	}
 	if s.broken != nil {
-		return 0, s.broken
+		if errRepair := s.repair(); errRepair != nil {
+			return 0, errRepair
+		}
 	}
 	now := s.now()
 	file, errFile := s.activeFile(now)
@@ -238,9 +239,7 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 	}
 	// A row is durable before it is indexed, so every row a read returns survives a crash.
 	if errSync := s.active.Sync(); errSync != nil {
-		// After a failed fsync the kernel may report later ones as clean, so what
-		// reached the disk is unknown. The row is not indexed; reopening rescans.
-		s.markBroken(file, errSync)
+		s.discardTail(file, offset)
 		return 0, fmt.Errorf("usage ledger: sync %s: %w", file.path, errSync)
 	}
 	file.size += int64(n)
@@ -249,10 +248,10 @@ func (s *Store) append(record coreusage.Record, endedAt time.Time) (uint64, erro
 	return row.Seq, nil
 }
 
-// discardTail removes a partially written line. Reads stop at file.size, so the
-// line is never served either way; when the truncation cannot be made durable the
-// store stops appending, because the next row would follow bytes that may or may
-// not survive a crash.
+// discardTail removes a failed line. Reads stop at file.size, so the line is
+// never served either way; when the truncation cannot be made durable the store
+// is marked broken, because the next row would follow bytes that may or may not
+// survive a crash.
 func (s *Store) discardTail(file *dayFile, offset int64) {
 	errTruncate := s.active.Truncate(offset)
 	if errTruncate == nil {
@@ -263,10 +262,40 @@ func (s *Store) discardTail(file *dayFile, offset int64) {
 	}
 }
 
-// markBroken stops appends until the store is reopened.
+// markBroken makes the next append rescan the active file first.
 func (s *Store) markBroken(file *dayFile, err error) {
-	log.WithError(err).Errorf("usage ledger: %s is in an unknown state; recording stops until restart", file.path)
+	log.WithError(err).Errorf("usage ledger: could not discard a failed row in %s; it is rescanned before the next row", file.path)
 	s.broken = fmt.Errorf("usage ledger: %s is in an unknown state: %w", file.path, err)
+}
+
+// repair reopens a broken store's active file from what is on disk, as a restart
+// would: a complete failed row that survived is indexed under its own seq, and a
+// torn one is truncated. On failure the store stays broken and the next append
+// tries again.
+func (s *Store) repair() error {
+	file := s.lastFile()
+	if file == nil {
+		s.broken = nil
+		return nil
+	}
+	// Rows are indexed only once synced, as on every append.
+	errRepair := s.closeActive()
+	var rescanned *dayFile
+	if errRepair == nil {
+		rescanned, errRepair = scanDayFile(file.path, file.day)
+	}
+	if errRepair == nil {
+		errRepair = syncFile(file.path)
+	}
+	if errRepair != nil {
+		return fmt.Errorf("%w; repair failed: %w", s.broken, errRepair)
+	}
+	s.files[len(s.files)-1] = rescanned
+	s.nextSeq = max(s.nextSeq, rescanned.lastSeq+1)
+	s.lastCommit = max(s.lastCommit, rescanned.lastCommit)
+	s.broken = nil
+	log.Infof("usage ledger: recording resumed in %s", file.path)
+	return nil
 }
 
 // Query returns rows with seq > after in ascending order, scanning at most limit
@@ -587,6 +616,22 @@ func (s *Store) writeMeta(meta ledgerMeta) error {
 		return fmt.Errorf("usage ledger: write metadata: %w", errWrite)
 	}
 	return syncDir(s.dir)
+}
+
+// syncFile flushes a file's data to disk.
+func syncFile(path string) error {
+	handle, errOpen := os.OpenFile(path, os.O_RDWR, 0)
+	if errOpen != nil {
+		return fmt.Errorf("usage ledger: sync %s: %w", path, errOpen)
+	}
+	errSync := handle.Sync()
+	if errClose := handle.Close(); errSync == nil {
+		errSync = errClose
+	}
+	if errSync != nil {
+		return fmt.Errorf("usage ledger: sync %s: %w", path, errSync)
+	}
+	return nil
 }
 
 // makeDurableDir creates dir and any missing parents, syncing each new entry's
