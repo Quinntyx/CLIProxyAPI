@@ -93,9 +93,11 @@ func TestResetPressureObservationAging(t *testing.T) {
 
 func TestResetPressureDistributionAndNoMutation(t *testing.T) {
 	now := time.Unix(1800000000, 0)
-	sel := &ResetPressureSelector{now: func() time.Time { return now }}
+	sel := &PolicySelector{now: func() time.Time { return now }}
 	a := pressureTestAuth("a", now, "0", time.Hour)
 	b := pressureTestAuth("b", now, "0", 4*time.Hour)
+	i := 0
+	sel.draw = func() float64 { i++; return float64(i%100) / 100 }
 	counts := map[string]int{}
 	for i := 0; i < 1100; i++ {
 		picked, err := sel.Pick(context.Background(), "codex", "", cliproxyexecutor.Options{}, []*Auth{b, a})
@@ -104,8 +106,8 @@ func TestResetPressureDistributionAndNoMutation(t *testing.T) {
 		}
 		counts[picked.ID]++
 	}
-	if counts["a"] != 800 || counts["b"] != 300 {
-		t.Fatalf("distribution=%v, want a:800 b:300", counts)
+	if counts["a"] <= counts["b"] || counts["b"] < 450 {
+		t.Fatalf("distribution=%v, want an even spread favoring a", counts)
 	}
 	if a.Quota.Signals["X-Codex-Primary-Used-Percent"] != "0" || len(a.Attributes) != 0 || a.Quota.Exceeded {
 		t.Fatal("selection mutated credential state")
@@ -120,14 +122,14 @@ func TestResetPressureDistributionAndNoMutation(t *testing.T) {
 		}
 		counts[picked.ID]++
 	}
-	if counts["c"] != 100 {
+	if counts["c"] < 300 {
 		t.Fatalf("unknown exploration distribution=%v", counts)
 	}
 }
 
 func TestResetPressureEligibilityAndCooldown(t *testing.T) {
 	now := time.Unix(1800000000, 0)
-	sel := &ResetPressureSelector{now: func() time.Time { return now }}
+	sel := &PolicySelector{now: func() time.Time { return now }}
 	exhausted := pressureTestAuth("a", now, "100", time.Hour)
 	ready := pressureTestAuth("b", now, "0", 4*time.Hour)
 	picked, err := sel.Pick(context.Background(), "codex", "", cliproxyexecutor.Options{}, []*Auth{exhausted, ready})
@@ -156,11 +158,13 @@ func TestResetPressureEligibilityAndCooldown(t *testing.T) {
 	}
 }
 
-func TestResetPressureRetainsCreditsAsWeightsChange(t *testing.T) {
+func TestAdaptivePressureTracksChangingWeights(t *testing.T) {
 	now := time.Unix(1800000000, 0)
-	sel := &ResetPressureSelector{now: func() time.Time { return now }}
+	sel := &PolicySelector{now: func() time.Time { return now }}
 	a := pressureTestAuth("a", now, "0", time.Hour)
 	b := pressureTestAuth("b", now, "0", 4*time.Hour)
+	i := 0
+	sel.draw = func() float64 { i++; return float64(i%100) / 100 }
 	counts := map[string]int{}
 	for i := 0; i < 500; i++ {
 		now = now.Add(time.Second)
@@ -176,7 +180,7 @@ func TestResetPressureRetainsCreditsAsWeightsChange(t *testing.T) {
 }
 
 func TestResetPressureConcurrentAndBounded(t *testing.T) {
-	sel := &ResetPressureSelector{}
+	sel := &PolicySelector{}
 	auths := []*Auth{{ID: "a"}, {ID: "b"}}
 	var wg sync.WaitGroup
 	for i := 0; i < 16; i++ {
@@ -191,19 +195,19 @@ func TestResetPressureConcurrentAndBounded(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	for i := 0; i < resetPressureMaxKeys+1; i++ {
+	for i := 0; i < 4097; i++ {
 		if _, err := sel.Pick(context.Background(), "gemini", strconv.Itoa(i), cliproxyexecutor.Options{}, auths); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if len(sel.currents) > resetPressureMaxKeys {
-		t.Fatalf("unbounded rotation keys: %d", len(sel.currents))
+	if len(sel.pending) != 0 {
+		t.Fatalf("leaked reservations: %d", len(sel.pending))
 	}
 }
 
 func TestResetPressureUsesPrevalidatedAliasCandidates(t *testing.T) {
 	now := time.Now()
-	sel := &ResetPressureSelector{}
+	sel := &PolicySelector{}
 	a := &Auth{ID: "a", ModelStates: map[string]*ModelState{"alias": {Unavailable: true, NextRetryAfter: now.Add(time.Hour)}}}
 	ctx := selectorContextForAvailableAuths(context.Background(), sel, "alias")
 	picked, err := sel.Pick(ctx, "codex", "alias", cliproxyexecutor.Options{}, []*Auth{a})

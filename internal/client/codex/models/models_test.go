@@ -1646,3 +1646,24 @@ func assertCodexNullableFieldCleared(t *testing.T, entry map[string]any, key str
 		t.Errorf("%s = %#v, want null", key, value)
 	}
 }
+
+// A route alias paired with a ":fast" route offers that tier in the Codex
+// client catalog; a model without tiers keeps an empty list.
+func TestCodexClientModelsResponse_CarriesRouteServiceTiers(t *testing.T) {
+	resp := BuildResponse([]map[string]any{
+		{"id": "routed-alias", "service_tiers": []any{map[string]any{"id": "fast", "name": "Fast"}}},
+		{"id": "tierless-alias"},
+	}, nil, false)
+	models, _ := resp["models"].([]map[string]any)
+	tiers := map[string]any{}
+	for _, model := range models {
+		tiers[stringModelValue(model, "slug")] = model["service_tiers"]
+	}
+	routed, _ := tiers["routed-alias"].([]any)
+	if len(routed) != 1 || routed[0].(map[string]any)["id"] != "fast" {
+		t.Fatalf("routed-alias service_tiers = %#v", tiers["routed-alias"])
+	}
+	if tierless, _ := tiers["tierless-alias"].([]any); len(tierless) != 0 {
+		t.Fatalf("tierless-alias service_tiers = %#v", tiers["tierless-alias"])
+	}
+}

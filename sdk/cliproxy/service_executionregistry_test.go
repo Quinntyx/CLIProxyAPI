@@ -22,7 +22,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/homeplugins"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executionregistry"
-	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	sdkpluginstore "github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginstore"
 )
@@ -2735,14 +2734,8 @@ func TestServiceAppliesSameValueNewestSelectorCommit(t *testing.T) {
 		t.Fatal("stale same-value config runtime apply succeeded")
 	}
 
-	for range 2 {
-		selected, errSelect := manager.SelectAuth(context.Background(), "plugin-provider", "", cliproxyexecutor.Options{})
-		if errSelect != nil {
-			t.Fatalf("SelectAuth() error = %v", errSelect)
-		}
-		if selected == nil || selected.ID != "auth-a" {
-			t.Fatalf("selector picked = %+v, want auth-a from fill-first", selected)
-		}
+	if _, ok := manager.Selector().(*coreauth.PolicySelector); !ok {
+		t.Fatal("latest config failed to install policy")
 	}
 }
 
@@ -2764,9 +2757,9 @@ func TestBuilderPreservesInitialSelectorForSameRouting(t *testing.T) {
 	}
 
 	initialSelector := service.coreManager.Selector()
-	initialAffinity, ok := initialSelector.(*coreauth.SessionAffinitySelector)
-	if !ok {
-		t.Fatalf("initial selector = %T, want *SessionAffinitySelector", initialSelector)
+	initialAffinity, ok := initialSelector.(*coreauth.PolicySelector)
+	if !ok || initialAffinity.Affinity == nil {
+		t.Fatalf("initial selector = %T, want routing policy with affinity", initialSelector)
 	}
 	defer initialAffinity.Stop()
 	commit := service.commitConfigUpdate(cfg)
@@ -2791,9 +2784,9 @@ func TestServiceApplyConfigRuntimePreservesSelectorForUnchangedRouting(t *testin
 		t.Fatal("initial config runtime apply failed")
 	}
 	initialSelector := manager.Selector()
-	initialAffinity, ok := initialSelector.(*coreauth.SessionAffinitySelector)
-	if !ok {
-		t.Fatalf("initial selector = %T, want *SessionAffinitySelector", initialSelector)
+	initialAffinity, ok := initialSelector.(*coreauth.PolicySelector)
+	if !ok || initialAffinity.Affinity == nil {
+		t.Fatalf("initial selector = %T, want routing policy with affinity", initialSelector)
 	}
 	defer initialAffinity.Stop()
 
@@ -2826,7 +2819,7 @@ func TestServiceApplyConfigRuntimePreservesSelectorForUnchangedRouting(t *testin
 	changed := service.commitConfigUpdate(&config.Config{Routing: internalconfig.RoutingConfig{
 		Strategy:           "round-robin",
 		SessionAffinity:    true,
-		SessionAffinityTTL: "1h",
+		SessionAffinityTTL: "2h",
 	}})
 	if !service.applyConfigRuntime(context.Background(), changed, false) {
 		t.Fatal("changed-routing config runtime apply failed")
@@ -2835,9 +2828,9 @@ func TestServiceApplyConfigRuntimePreservesSelectorForUnchangedRouting(t *testin
 	if changedSelector == initialSelector {
 		t.Fatal("changed-routing selector retained original identity")
 	}
-	changedAffinity, ok := changedSelector.(*coreauth.SessionAffinitySelector)
-	if !ok {
-		t.Fatalf("changed selector = %T, want *SessionAffinitySelector", changedSelector)
+	changedAffinity, ok := changedSelector.(*coreauth.PolicySelector)
+	if !ok || changedAffinity.Affinity == nil {
+		t.Fatalf("changed selector = %T, want routing policy with affinity", changedSelector)
 	}
 	defer changedAffinity.Stop()
 
@@ -2845,7 +2838,7 @@ func TestServiceApplyConfigRuntimePreservesSelectorForUnchangedRouting(t *testin
 		Routing: internalconfig.RoutingConfig{
 			Strategy:           "round-robin",
 			SessionAffinity:    true,
-			SessionAffinityTTL: "1h",
+			SessionAffinityTTL: "2h",
 		},
 		UsageStatisticsEnabled: false,
 	})

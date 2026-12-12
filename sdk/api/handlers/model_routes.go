@@ -2,16 +2,22 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
+	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 	"golang.org/x/net/context"
@@ -19,17 +25,23 @@ import (
 
 // modelRouteTarget is one resolved step of a configured model route.
 type modelRouteTarget struct {
-	// Alias is the client-visible model id; responses and usage keep it.
+	// Alias is the client-visible base model id; responses and usage keep it.
 	Alias string
 	// Provider is the resolved execution provider key.
 	Provider string
 	// Model is the provider model id, carrying any requested thinking suffix.
 	Model  string
 	Params map[string]any
+	// TierRoute is the tier whose "<alias>:<tier>" route this target belongs
+	// to, or "" for a base route target.
+	TierRoute string
+	funding   coreauth.FundingPass
 }
 
-// resolveModelRoute returns the ordered targets for a configured alias. Nested
-// target executions, forced-provider executions and Home mode never re-route.
+// resolveModelRoute returns the ordered targets for a configured alias. A
+// requested speed tier tries the paired "<alias>:<tier>" route's targets
+// first, then the base route's. Nested target
+// executions, forced-provider executions and Home mode never re-route.
 func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelExecutionOptions) ([]modelRouteTarget, bool) {
 	if h == nil || h.Cfg == nil || len(h.Cfg.ModelRoutes) == 0 || execOptions.modelRoute != nil {
 		return nil, false
@@ -56,19 +68,51 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 		suffix = parsed.RawSuffix
 	}
 	targets := make([]modelRouteTarget, 0, len(route.Targets))
+	if tier := execOptions.speedTier.apply; tier != "" {
+		if tierRoute, okTier := h.Cfg.LookupModelRoute(servicetier.TierModel(alias, tier)); okTier {
+			targets = h.appendModelRouteTargets(targets, tierRoute, alias, suffix, tier)
+		}
+	}
+	// The base route serves a request without a tier, a tier without its own
+	// route, and a tier route whose targets all failed. Every target owes the
+	// tier; each executor expresses what its upstream can, and an endpoint that
+	// is fast by itself, such as Inco's "<model>:fast", needs nothing more.
+	targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
+	if classes := h.AuthManager.RouteFunding(); len(targets) > 1 && len(classes) > 0 {
+		var ordered []modelRouteTarget
+		for _, target := range targets {
+			passes := classes[target.Provider]
+			if len(passes) == 0 {
+				ordered = append(ordered, target)
+				continue
+			}
+			for _, pass := range passes {
+				target.funding = pass
+				ordered = append(ordered, target)
+			}
+		}
+		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int { return cmp.Compare(a.funding, b.funding) })
+		targets = ordered
+	}
+	return targets, len(targets) > 0
+}
+
+// appendModelRouteTargets resolves one route's targets under the base alias.
+func (h *BaseAPIHandler) appendModelRouteTargets(targets []modelRouteTarget, route config.ModelRoute, alias, suffix, tierRoute string) []modelRouteTarget {
 	for _, target := range route.Targets {
 		model := target.Model
 		if suffix != "" {
 			model = fmt.Sprintf("%s(%s)", model, suffix)
 		}
 		targets = append(targets, modelRouteTarget{
-			Alias:    alias,
-			Provider: h.modelRouteProviderKey(target.Provider),
-			Model:    model,
-			Params:   target.Params,
+			Alias:     alias,
+			Provider:  h.modelRouteProviderKey(target.Provider),
+			Model:     model,
+			Params:    target.Params,
+			TierRoute: tierRoute,
 		})
 	}
-	return targets, len(targets) > 0
+	return targets
 }
 
 // modelRouteProviderKey prefers an OpenAI-compatible provider with the
@@ -94,12 +138,27 @@ func (t *modelRouteTarget) options(execOptions modelExecutionOptions) modelExecu
 	return execOptions
 }
 
+// modelRouteBody removes client tier fields before a routed execution, since
+// targets such as Inco or OpenRouter reject unknown service_tier and speed
+// values, and a tier still owed upstream travels in execution metadata. A
+// Codex target keeps a non-tier service_tier such as "flex", which it accepts.
+func modelRouteBody(rawJSON []byte, provider string) []byte {
+	if provider == "codex" {
+		if value := gjson.GetBytes(rawJSON, "service_tier"); value.Exists() && servicetier.FromServiceTier(value.String()) == "" {
+			stripped, _ := sjson.DeleteBytes(rawJSON, "speed")
+			return stripped
+		}
+	}
+	return servicetier.StripBody(rawJSON)
+}
+
 // applyModelRouteMetadata keeps the alias as the requested model and hands the
 // target params to executors, which apply them before user payload rules.
 func applyModelRouteMetadata(meta map[string]any, route *modelRouteTarget) {
 	if route == nil || meta == nil {
 		return
 	}
+	route.funding.Apply(meta)
 	meta[coreexecutor.RequestedModelMetadataKey] = route.Alias
 	if len(route.Params) > 0 {
 		meta[coreexecutor.ModelRouteParamsMetadataKey] = route.Params
@@ -128,6 +187,7 @@ func modelRouteFailoverAllowed(ctx context.Context, errMsg *interfaces.ErrorMess
 func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelRouteTarget, run func(modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage)) ([]byte, http.Header, *interfaces.ErrorMessage) {
 	var lastErr *interfaces.ErrorMessage
 	for i := range targets {
+		logTierRouteFallback(targets, i)
 		body, headers, errMsg := run(targets[i])
 		if errMsg == nil {
 			return rewriteModelRouteResponse(body, targets[i].Alias), headers, nil
@@ -140,11 +200,20 @@ func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelR
 	return nil, nil, lastErr
 }
 
+// logTierRouteFallback records that a speed tier's own route failed and the
+// request moves on to the base route, which may run at standard speed.
+func logTierRouteFallback(targets []modelRouteTarget, i int) {
+	if i > 0 && targets[i-1].TierRoute != "" && targets[i].TierRoute == "" {
+		log.Infof("model route %s: %s tier route failed, falling back to the base route", targets[i].Alias, targets[i-1].TierRoute)
+	}
+}
+
 // streamModelRoute tries targets until one yields its first chunk. Once any
 // business output has been forwarded, later failures are never retried elsewhere.
 func (h *BaseAPIHandler) streamModelRoute(ctx context.Context, targets []modelRouteTarget, run func(modelRouteTarget) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage)) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
 	var lastErr *interfaces.ErrorMessage
 	for i := range targets {
+		logTierRouteFallback(targets, i)
 		dataChan, headers, errChan := run(targets[i])
 		first, firstOK, errMsg, canceled := firstModelRouteStreamItem(ctx, dataChan, errChan)
 		if canceled {

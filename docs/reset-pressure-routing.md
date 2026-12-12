@@ -1,72 +1,41 @@
-# Reset-pressure routing
+# Routing after the fork
 
-Select `routing.strategy: reset-pressure` (`rp` and `resetpressure` are aliases).
-The strategy is available at startup, during configuration reload, and through
-the management API in both legacy and v8 configurations.
+The server no longer switches algorithms based on `routing.strategy`. Existing values still parse. Nonpositive credential weights disable selection. Positive weights no longer promise a traffic ratio. Explicit credential priority still groups eligible accounts within a funding class. The SDK still exposes selectors for applications that supply their own policy.
+
+## Before upgrading
+
+Classify API keys in `routing.resources`. Use the credential ID or the provider key, for example `openai-compatible-local`. An ID overrides the provider setting. The server treats unclassified API keys as purchased and ordinary OAuth accounts as subscriptions. OpenRouter always counts as purchased, including a compatibility provider with an `openrouter.ai` base URL.
 
 ```yaml
 routing:
-  strategy: reset-pressure
-  session-affinity: false
+  session-affinity: true
+  session-affinity-subagents: false
+  resources:
+    openai-compatible-local: subscription
+    my-included-credit-key: bundled
+  bridges:
+    - id: finish-build-17
+      session: "codex:build-17"
+      attempts: 3
+      expires: "2026-01-01T12:00:00Z"
 ```
 
-## How requests are distributed
+The example grant has expired. To authorize a manual prompt or a short continuation, choose a fresh ID, set a deadline and supply the explicit session identity. `Session-Id: build-17` maps to `codex:build-17`. Only grant access on a trusted client boundary. Session IDs identify requests, not people. The proxy cannot tell how close a task is to completion or whether a person typed a message.
 
-For each account, valid observations of the five-hour and seven-day quotas give:
+The proxy tries subscription capacity before bundled credit and purchased credit last. Model routes retain their configured order within each class. Without a grant, a paid-only request fails with `402`. A grant allows 1–100 executor attempts, **not a dollar amount**. Use a provider spending limit to cap the bill. A failed attempt still counts. Paid duplex streams cannot open multiple turns on a single grant slot. Forks and sessions with parent references cannot inherit a grant.
 
-```
-window pressure = (1 - used fraction) * window duration / max(time to reset, 60s)
-account weight  = 1 + min(1000, max(5h pressure, weekly pressure))
-```
+The proxy claims each slot by creating a directory under `<auth-dir>/.bridges/`. Keep the same absolute auth directory across restarts. Replicas need a shared filesystem with atomic directory creation or they will have separate allowances. Do not clear the directory while a grant is active. Remove expired grants from the config.
 
-A smooth weighted selection allocates requests proportionally to these weights.
-Consequently, unused quota close to **either** reset gets more traffic. Window
-length normalization prevents the weekly budget from being dwarfed by the 5h
-budget. The maximum, rather than the sum, avoids counting the same request's
-consumption twice. Less remaining quota reduces pressure; a known 100%-consumed
-window excludes the account until its observed reset. If every candidate is
-exhausted, selection returns the normal cooldown error and earliest recovery.
+## How the server picks an account
 
-For example, otherwise identical unused 5h accounts resetting in one and four
-hours have weights 6 and 2.25: about 73% and 27% of requests. An unused weekly
-account resetting in one day has weight 8. As time passes toward reset, its
-weight increases without resetting the selection credits.
+A request specifies a model and a minimum speed. An unsupported Fast or Ultrafast request fails instead of running at standard speed. A regular Codex OAuth request can run at Fast when both the weekly and five-hour windows have fresh surplus. Capped accounts and downstream WebSockets skip automatic upgrades. User payload rules still run last. Check for rules that remove or replace `service_tier` or `speed` before enabling Fast in a client.
 
-This is a bounded **heuristic**, not a promise of optimal token allocation:
-percentages do not reveal absolute subscription capacity or future demand, and
-both budgets constrain actual execution. All quotas use upstream observations;
-there is no quota-polling traffic and no synthetic quota metadata persisted in
-credential files.
+The router excludes exhausted windows, cooldowns and accounts outside their configured caps. It scores the remaining accounts on quota pressure, account preference and outstanding work. [Burn urgency](burn-deadline-routing.md) contributes to the quota score. A new session draws from accounts close to the best score, using logarithmic weights. Selection records the outstanding request before another draw can run. Streaming requests keep that load until the stream ends.
 
-## Observations and safety
+Enable `session-affinity` to retain a binding across a wider score gap than a new request would accept. By default children make independent draws. A cached WebSocket delta cannot migrate to another account. If the account becomes unavailable, the client needs to replay full context.
 
-- Codex HTTP responses and websocket quota events already feed the passive quota
-  snapshot. Primary/secondary `used-percent`, `window-minutes`, `reset-at`, and
-  `reset-after-seconds` are consumed. Explicit window durations must be 300 or
-  10080 minutes, so primary and secondary can be swapped safely. Without a
-  duration, the conventional primary=5h / secondary=7d mapping is used.
-- Claude's unified `5h` / `7d` utilization (fractions) and reset headers are also
-  supported. Additional model-specific limits are deliberately not scored.
-- Absolute Unix-second or RFC3339 resets take precedence. Relative countdowns
-  are anchored to **observation time**, not selection time. Once a reset passes,
-  that window's old observation is ignored, not assumed to have refilled.
-- Missing, malformed, nonfinite, out-of-range, expired, or implausibly distant
-  observations contribute no pressure. Unknown accounts and unsupported
-  providers retain weight 1, giving exploration traffic and ordinary fair
-  balancing. A new/restarted process learns quota information as responses arrive.
-- Existing disablement, model capability, retry exclusions, credential priority,
-  cooldown, and websocket eligibility remain authoritative. Pressure balances
-  accounts within the highest available explicit priority tier. Static `weight`
-  fields are specific to weighted-round-robin and are not used here.
-- Session affinity and an installed scheduler plugin can override per-request
-  balancing. Disable affinity and avoid an overriding scheduler plugin when
-  reset-pressure should govern every request. The strategy uses the manager's
-  live selection path, not the static round-robin scheduler fast path.
-- Selection is concurrency-safe, bounds rotation state, preserves fractional
-  credits across changing pressure, and never modifies credential or cooldown
-  state. A one-minute denominator floor and maximum boost bound near-reset spikes.
+## Model discovery
 
-Known exhaustion also excludes accounts that might otherwise consume purchased
-overage/credits: this strategy optimizes included quota rather than spending
-extra credits. Other clients consuming the same account can make snapshots
-inexact; upstream errors and normal retries remain the final authority.
+The server starts Codex OAuth discovery alongside its catalog readers. No separate timer or login script is required. Look for `Codex account discovery started` and `refreshed Codex account models` in the logs. A failed refresh keeps the last good account snapshot in memory and retries on the next minute tick. A restart begins with the configured catalog. New logins join on the next tick.
+
+Only native Codex OAuth accounts use the ChatGPT discovery endpoint. Custom base URLs and API keys retain their configured catalogs. Home delegates discovery to the control plane. `--local-model` disables remote Codex discovery.

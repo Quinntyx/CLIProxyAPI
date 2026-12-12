@@ -28,7 +28,7 @@ func TestIdlePreferencePersonalThenCappedBusinessThenUncapped(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	b := burnTestController(now)
 	auths := idlePreferenceAccounts(now)
-	selector := &BurnDeadlineSelector{Controller: b, Fallback: &RoundRobinSelector{}}
+	selector := &PolicySelector{Controller: b, draw: func() float64 { return .99 }}
 	pick := func(want string) {
 		t.Helper()
 		chosen, err := selector.Pick(context.Background(), "codex", "", exec.Options{}, auths)
@@ -47,7 +47,7 @@ func TestIdlePreferencePersonalThenCappedBusinessThenUncapped(t *testing.T) {
 	pick("a-business")
 }
 
-func TestIdlePreferenceOverridesLowerPreferenceStickyBinding(t *testing.T) {
+func TestIdlePreferenceAloneDoesNotEvictStickyBinding(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	b := burnTestController(now)
 	auths := idlePreferenceAccounts(now)
@@ -56,14 +56,14 @@ func TestIdlePreferenceOverridesLowerPreferenceStickyBinding(t *testing.T) {
 	if _, err := sticky.Pick(context.Background(), "codex", "", opts, auths[:1]); err != nil {
 		t.Fatal(err)
 	}
-	selector := &BurnDeadlineSelector{Controller: b, Fallback: sticky}
+	selector := &PolicySelector{Controller: b, Affinity: sticky}
 	chosen, err := selector.Pick(context.Background(), "codex", "", opts, auths)
-	if err != nil || chosen == nil || chosen.ID != "z-personal" {
-		t.Fatalf("idle preference did not override phone account binding: %+v, %v", chosen, err)
+	if err != nil || chosen == nil || chosen.ID != auths[0].ID {
+		t.Fatalf("idle preference destroyed a warm binding: %+v, %v", chosen, err)
 	}
 }
 
-func TestBurnPressureOverridesIdlePreferenceAndRetainsLatch(t *testing.T) {
+func TestUrgentBusinessAccountCanCompeteWithPersonal(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	b := burnTestController(now)
 	auths := idlePreferenceAccounts(now)
@@ -75,7 +75,7 @@ func TestBurnPressureOverridesIdlePreferenceAndRetainsLatch(t *testing.T) {
 	b.lastTokenTPS = 10
 	w := b.accounts[codexQuotaIdentity(phone)].Windows["weekly"]
 	w.PercentPerToken, w.CalibrationSamples = .1, 2
-	selector := &BurnDeadlineSelector{Controller: b, Fallback: NewSessionAffinitySelector(&RoundRobinSelector{})}
+	selector := &PolicySelector{Controller: b, draw: func() float64 { return 0 }, Affinity: NewSessionAffinitySelector(&RoundRobinSelector{})}
 	opts := exec.Options{Headers: http.Header{"Session-Id": []string{"urgent-session"}}}
 	for range 3 {
 		chosen, err := selector.Pick(context.Background(), "codex", "", opts, auths)
@@ -84,6 +84,7 @@ func TestBurnPressureOverridesIdlePreferenceAndRetainsLatch(t *testing.T) {
 		}
 	}
 	phone.Disabled = true
+	selector.draw = func() float64 { return .99 }
 	chosen, err := selector.Pick(context.Background(), "codex", "", opts, auths)
 	if err != nil || chosen == nil || chosen.ID != "z-personal" {
 		t.Fatalf("inactive burn target did not restore idle preference: %+v, %v", chosen, err)
@@ -94,13 +95,13 @@ func TestIdlePreferenceRespectsExplicitPriorityAndLeavesUnknownPlansUnchanged(t 
 	now := time.Now().Truncate(time.Second)
 	auths := idlePreferenceAccounts(now)
 	auths[0].Attributes = map[string]string{"priority": "10"}
-	selector := &BurnDeadlineSelector{Controller: burnTestController(now), Fallback: &RoundRobinSelector{}}
+	selector := &PolicySelector{Controller: burnTestController(now), draw: func() float64 { return .99 }}
 	chosen, err := selector.Pick(context.Background(), "codex", "", exec.Options{}, auths)
 	if err != nil || chosen == nil || chosen.ID != auths[0].ID {
 		t.Fatalf("explicit priority was overridden: %+v, %v", chosen, err)
 	}
 	unknown := []*Auth{{ID: "x", Provider: "codex"}, {ID: "y", Provider: "codex"}}
-	if len(preferIdleCodexAccounts(unknown)) != 2 {
+	if codexIdlePreference(unknown[0]) != codexIdlePreference(unknown[1]) {
 		t.Fatal("unknown accounts lost baseline selection")
 	}
 }
@@ -162,7 +163,7 @@ func TestIdlePreferenceDoesNotStarveWhenPreferredTierIsRefused(t *testing.T) {
 	uncapped.Quota = burnTestQuota(now, 20, 10, now.Add(3*time.Hour), now.Add(24*time.Hour))
 	b.Observe(uncapped, uncapped.Quota, now)
 	b.lastTokenTPS = 10
-	selector := &BurnDeadlineSelector{Controller: b, Fallback: &ResetPressureSelector{}}
+	selector := &PolicySelector{Controller: b, draw: func() float64 { return .99 }}
 	chosen, err := selector.Pick(context.Background(), "codex", "", exec.Options{}, []*Auth{exhausted, uncapped})
 	if err != nil || chosen == nil || chosen.ID != uncapped.ID {
 		t.Fatalf("starved routing: chosen=%+v err=%v", chosen, err)

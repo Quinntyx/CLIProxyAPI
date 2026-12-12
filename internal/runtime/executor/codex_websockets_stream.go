@@ -748,6 +748,8 @@ type codexWebsocketPrepared struct {
 	replayScope          codexReasoningReplayScope
 	optimizeMultiAgentV2 bool
 	multiAgentV2Conflict bool
+	// serviceTier is the service tier the request records for usage.
+	serviceTier string
 }
 
 func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (*codexWebsocketPrepared, error) {
@@ -773,6 +775,8 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 	if err != nil {
 		return nil, err
 	}
+	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
 
 	finalizePayload := helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts)
 	body = helps.SetStringIfDifferent(body, "model", baseModel)
@@ -817,5 +821,6 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		replayScope:          replayScope,
 		optimizeMultiAgentV2: optimizeMultiAgentV2,
 		multiAgentV2Conflict: multiAgentV2Conflict,
+		serviceTier:          metadataString(opts.Metadata, cliproxyexecutor.ServiceTierMetadataKey),
 	}, nil
 }

@@ -11,10 +11,12 @@ import (
 	"sync"
 
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -54,6 +56,21 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 	var unacknowledgedSteers []string
 	acceptedSteers := make(map[string]string)
 	current := initial
+	resolveTurn := cliproxyexecutor.WebsocketTurnResolverFromContext(ctx)
+	initialModel := strings.TrimSpace(gjson.GetBytes(initial.originalPayload, "model").String())
+	if initialModel == "" {
+		initialModel = req.Model
+	}
+	var initialTurn *cliproxyexecutor.WebsocketTurn
+	if resolveTurn != nil {
+		// A routed request reaches here without its body tier fields; the
+		// tier it was dispatched with travels in metadata.
+		initialPayload := initial.originalPayload
+		if tier, _ := opts.Metadata[cliproxyexecutor.SpeedTierMetadataKey].(string); tier != "" {
+			initialPayload, _ = sjson.SetBytes(append([]byte(nil), initialPayload...), "service_tier", tier)
+		}
+		initialTurn = resolveTurn(initialModel, initialPayload)
+	}
 	responseID := ""
 	responseSettings := make(map[string]*codexWebsocketPrepared)
 	steeringSettings := make(map[string]*codexWebsocketPrepared)
@@ -153,7 +170,23 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				return true
 			}
 			model := strings.TrimSpace(gjson.GetBytes(payload, "model").String())
-			if model != "" && model != req.Model && model != gjson.GetBytes(initial.originalPayload, "model").String() {
+			// The gateway reads the turn once its model is known, inherited from
+			// the first request when the frame names none. The connection serves
+			// it only when both dispatch to the same model; otherwise the turn,
+			// such as one whose tier has its own route, is replayed.
+			var turn *cliproxyexecutor.WebsocketTurn
+			if resolveTurn != nil {
+				turnModel := model
+				if turnModel == "" {
+					turnModel = initialModel
+				}
+				turn = resolveTurn(turnModel, payload)
+				if turn.DispatchModel != initialTurn.DispatchModel || (turn.SpeedTier != "" && !registry.GetGlobalRegistry().ClientSupportsCodexTier(auth.ID, thinking.ParseSuffix(req.Model).ModelName, turn.SpeedTier)) {
+					fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
+					return false
+				}
+				model = ""
+			} else if model != "" && model != req.Model && model != initialModel {
 				fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 				return false
 			}
@@ -192,6 +225,9 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextReq, nextOpts := req, opts
 			nextReq.Payload = payload
 			nextOpts.OriginalRequest = payload
+			if turn != nil {
+				nextOpts.Metadata = helps.WithWebsocketTurn(opts.Metadata, turn)
+			}
 			prepared, errPrepare := e.prepareCodexWebsocketStream(streamCtx, auth, nextReq, nextOpts)
 			if errPrepare != nil {
 				fail(errPrepare)
@@ -437,7 +473,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				metadataMu.Unlock()
 				wakeWriter()
 				if !firstResponse {
-					reporter = helps.NewExecutorUsageReporter(ctx, e, req.Model, auth)
+					reporterCtx := ctx
+					if current.serviceTier != "" {
+						reporterCtx = coreusage.WithServiceTier(ctx, current.serviceTier)
+					}
+					reporter = helps.NewExecutorUsageReporter(reporterCtx, e, req.Model, auth)
 					reporter.SetTranslatedReasoningEffort(current.clientBody, current.to.String())
 					reporter.StartResponseTTFT()
 				}

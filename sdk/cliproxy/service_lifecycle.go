@@ -217,6 +217,8 @@ func (s *Service) Run(ctx context.Context) error {
 	s.registerModelRefreshCallback()
 	if !homeEnabled {
 		go s.runAntigravityModelRefresh(ctx)
+		discoveryDone := s.startAccountDiscovery(ctx, codexModelsEndpoint)
+		defer func() { runCancel(); <-discoveryDone }()
 	}
 
 	select {

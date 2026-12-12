@@ -23,7 +23,7 @@ func TestBurnFiveHourProjectionDoesNotTurnWeeklyScarcityIntoUrgency(t *testing.T
 	if got := b.projectedTokens(state, "five_hour", b.lastTokenTPS, now); math.Abs(got-want) > 1e-6 {
 		t.Fatalf("weekly budget distorted five-hour throughput: got %g, want %g", got, want)
 	}
-	if got := b.chooseForcedLocked([]*Auth{a}, now); got != "" {
+	if got := b.urgentResetLocked(a, b.lastTokenTPS, now); !got.IsZero() {
 		t.Fatalf("forced %q hours early despite enough throughput to finish in about ten minutes", got)
 	}
 }
@@ -39,7 +39,7 @@ func TestBurnForcedTargetRevalidatesCurrentPressure(t *testing.T) {
 			w := b.account(a.ID).Windows["five_hour"]
 			w.PercentPerToken, w.CalibrationSamples = .1, 2
 			b.lastTokenTPS = 1
-			if got := b.chooseForcedLocked([]*Auth{a}, now); got != a.ID {
+			if got := b.urgentResetLocked(a, b.lastTokenTPS, now); got.IsZero() {
 				t.Fatalf("genuine pressure did not force: %q", got)
 			}
 			switch change {
@@ -54,10 +54,7 @@ func TestBurnForcedTargetRevalidatesCurrentPressure(t *testing.T) {
 			case "invalid throughput":
 				b.lastTokenTPS = math.NaN()
 			}
-			if got := b.forcedEligibleLocked([]*Auth{a}, now); got != "" {
-				t.Fatalf("old target remains bypass authority after %s: %q", change, got)
-			}
-			if got := b.chooseForcedLocked([]*Auth{a}, now); got != "" {
+			if got := b.urgentResetLocked(a, b.lastTokenTPS, now); !got.IsZero() {
 				t.Fatalf("reselected nonurgent target after %s: %q", change, got)
 			}
 		})
@@ -77,7 +74,7 @@ func TestBurnExhaustedTargetIsNeverForced(t *testing.T) {
 	healthy.Quota = burnTestQuota(now, 20, 10, now.Add(3*time.Hour), now.Add(24*time.Hour))
 	b.Observe(healthy, healthy.Quota, now)
 	b.lastTokenTPS = 100
-	if got := b.chooseForcedLocked([]*Auth{exhausted, healthy}, now); got == exhausted.ID {
+	if got := b.urgentResetLocked(exhausted, b.lastTokenTPS, now); !got.IsZero() {
 		t.Fatal("exhausted account was selected as the forced burn target")
 	}
 }
@@ -95,14 +92,14 @@ func TestBurnStaleLatchDoesNotSurviveLostUrgency(t *testing.T) {
 	w := b.account(target.ID).Windows["five_hour"]
 	w.PercentPerToken, w.CalibrationSamples = .1, 2
 	b.lastTokenTPS = 1
-	if got := b.chooseForcedLocked([]*Auth{target}, now); got != target.ID {
+	if got := b.urgentResetLocked(target, b.lastTokenTPS, now); got.IsZero() {
 		t.Fatalf("genuine pressure did not latch the target: %q", got)
 	}
 	// The window exhausts before its reset; the latch must not survive.
 	later := now.Add(time.Minute)
 	target.Quota = burnTestQuota(later, 100, 10, later.Add(9*time.Minute), later.Add(24*time.Hour))
 	b.Observe(target, target.Quota, later)
-	if got := b.chooseForcedLocked([]*Auth{target}, later); got != "" {
+	if got := b.urgentResetLocked(target, b.lastTokenTPS, later); !got.IsZero() {
 		t.Fatalf("stale latch survived lost urgency: %q", got)
 	}
 }

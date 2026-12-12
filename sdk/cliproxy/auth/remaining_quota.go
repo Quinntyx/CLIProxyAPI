@@ -192,22 +192,3 @@ func (b *BurnController) remainingQuota(auths []*Auth, current *Auth, eligible m
 	}
 	return result
 }
-
-// Preserve read-only affinity inspection through the burn-routing wrapper. In
-// particular, inspecting a footer must not call Pick or activate a burn override.
-func (s *BurnDeadlineSelector) LookupAffinity(provider, model, sessionID string, filters ...func(string) bool) (string, string) {
-	if s == nil || s.Fallback == nil {
-		return "", "unsupported"
-	}
-	if observer, ok := s.Fallback.(interface {
-		LookupAffinity(string, string, string, ...func(string) bool) (string, string)
-	}); ok {
-		return observer.LookupAffinity(provider, model, sessionID, filters...)
-	}
-	if observer, ok := s.Fallback.(interface {
-		LookupAffinity(string, string, string) (string, string)
-	}); ok {
-		return observer.LookupAffinity(provider, model, sessionID)
-	}
-	return "", "unsupported"
-}

@@ -1,11 +1,9 @@
 # Burn-deadline routing
 
-The fork's dev branch supports `routing.strategy: reset-pressure` plus a `routing.burn-deadline` controller.
-Enable `routing.session-affinity` to retain account affinity by session and model. New sessions use reset pressure; calibrated burn deadlines can override affinity between requests. WebSocket cached deltas are rejected before upstream acceptance when changing accounts, letting Pi resend full context safely.
+The [router](reset-pressure-routing.md) uses burn urgency as one capacity signal. The controller measures throughput and quota. It no longer picks a credential or forces a WebSocket to move.
 
 ```yaml
 routing:
-  strategy: reset-pressure
   session-affinity: true
   session-affinity-ttl: 168h
   burn-deadline:
@@ -16,9 +14,9 @@ routing:
     state-file: ~/.local/state/cliproxyapi/burn.json
 ```
 
-The controller observes usage records and passively reported quota, and polls the Codex usage endpoint independently of prompting. It reports rolling output TPS and aggregate active token-equivalent throughput (overlapping request intervals count once). Input cache reads are discounted; observed quota changes calibrate account/window burn costs. Calibration needs at least two positive quota changes. Until then, normal sticky/reset-pressure routing continues without speculative forced switches.
+The controller observes usage records and passively reported quota, and polls the Codex usage endpoint independently of prompting. It reports rolling output TPS and aggregate active token-equivalent throughput (overlapping request intervals count once). Input cache reads are discounted; observed quota changes calibrate account/window burn costs. Calibration needs at least two positive quota changes. Until then, the router uses passive quota observations.
 
-For both five-hour and weekly windows, an account becomes urgent when `remaining usable quota / projected continuous burn >= threshold`. Weekly projection is bounded by the other five-hour window's capacity/reset. The earliest urgent deadline wins, and the choice is latched until its deadline, cap or availability changes. Predictions are estimates, not fixed Codex token allowances or guarantees of future throughput.
+For both five-hour and weekly windows, an account becomes urgent when `remaining usable quota / projected continuous burn >= threshold`. Weekly projection is bounded by the other five-hour window's capacity/reset. Urgency raises the capacity score. Other accounts can still receive traffic. Predictions are estimates, not fixed Codex token allowances or guarantees of future throughput.
 
 ## Request failures
 
@@ -28,7 +26,7 @@ Burn prioritization, session affinity and shared-account caps apply to credentia
 
 Each completed subscription-week contributes `100 - observed weekly used percent` waste. Inefficiency averages active weeks with nonzero locally recorded token usage; total waste averages all observed completed weeks, including idle weeks. Five-hour resets never enter these tallies. Initial/missing history cannot be reconstructed from tokens; stale closures are marked estimated. Quota consumed by other clients changes the observed remainder. Missing provider observations aren't invented as exact idle periods.
 
-`GET /v8/management/observability/burn` returns current account/window estimates, TPS, forced target and weekly history/tallies. It is protected by the existing management key. State is atomically written mode 0600; no access/refresh tokens or prompt content are persisted.
+`GET /v8/management/observability/burn` returns current account/window estimates, TPS and weekly history/tallies. It is protected by the existing management key. State is atomically written mode 0600; no access/refresh tokens or prompt content are persisted.
 
 ## Shared-account caps
 

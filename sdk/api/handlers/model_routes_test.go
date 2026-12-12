@@ -20,6 +20,9 @@ type routeCall struct {
 	model          string
 	requestedModel any
 	params         any
+	payload        []byte
+	serviceTier    any
+	speedTier      any
 }
 
 type routeTestExecutor struct {
@@ -40,6 +43,9 @@ func (e *routeTestExecutor) record(req coreexecutor.Request, opts coreexecutor.O
 		model:          req.Model,
 		requestedModel: opts.Metadata[coreexecutor.RequestedModelMetadataKey],
 		params:         opts.Metadata[coreexecutor.ModelRouteParamsMetadataKey],
+		payload:        append([]byte(nil), req.Payload...),
+		serviceTier:    opts.Metadata[coreexecutor.ServiceTierMetadataKey],
+		speedTier:      opts.Metadata[coreexecutor.SpeedTierMetadataKey],
 	})
 }
 
@@ -130,6 +136,18 @@ func okBody(req coreexecutor.Request) (coreexecutor.Response, error) {
 	return coreexecutor.Response{Payload: []byte(`{"id":"x","object":"chat.completion","model":"` + req.Model + `","choices":[]}`)}, nil
 }
 
+func TestModelRouteTriesQuotaBeforeMeteredTarget(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: okBody}, testRoutes)
+	f.handler.AuthManager.SetSelector(&coreauth.PolicySelector{})
+	cfg := &sdkconfig.Config{}
+	cfg.Routing.Resources = map[string]string{"route-alpha-auth": "bundled"}
+	f.handler.AuthManager.SetConfig(cfg)
+	_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","messages":[]}`), "")
+	if calls := f.snapshot(); errMsg != nil || len(calls) != 1 || calls[0].provider != "beta" {
+		t.Fatalf("expected subscription first: %+v, %v", calls, errMsg)
+	}
+}
+
 func TestModelRouteFallsBackAcrossUnrelatedModelsInOrder(t *testing.T) {
 	alpha := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
 		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, `{"error":{"message":"overloaded"}}`)
@@ -169,33 +187,147 @@ func TestModelRouteFallsBackAcrossUnrelatedModelsInOrder(t *testing.T) {
 	}
 }
 
-func TestModelRouteColonAliasIsAnOrdinaryIndependentRoute(t *testing.T) {
-	alpha := &routeTestExecutor{execute: okBody}
-	beta := &routeTestExecutor{execute: okBody}
+// Fast reached by slug ("<alias>:fast") or by body (service_tier/speed) lands
+// on the same paired ":fast" route target. The client sees and usage records
+// the base alias plus the tier, and the tier fields never reach the target.
+func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
+	cases := []struct {
+		name  string
+		model string
+		body  string
+		usage string
+	}{
+		{name: "slug", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast"}`, usage: "fast"},
+		{name: "service_tier fast", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"fast"}`, usage: "fast"},
+		{name: "service_tier priority", model: "my-custom-model", body: `{"model":"my-custom-model","service_tier":"priority"}`, usage: "priority"},
+		{name: "anthropic speed", model: "my-custom-model", body: `{"model":"my-custom-model","speed":"fast"}`, usage: "fast"},
+		// Both forms present: the slug wins over a disagreeing body tier.
+		{name: "slug wins over body default", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"default"}`, usage: "fast"},
+		{name: "slug wins over body ultrafast", model: "my-custom-model:fast", body: `{"model":"my-custom-model:fast","service_tier":"ultrafast"}`, usage: "fast"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			alpha := &routeTestExecutor{execute: okBody}
+			beta := &routeTestExecutor{execute: okBody}
+			f := newRouteFixture(t, alpha, beta, testRoutes)
+
+			body, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", tc.model, []byte(tc.body), "")
+			if errMsg != nil {
+				t.Fatalf("unexpected error: %v", errMsg.Error)
+			}
+			if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model" {
+				t.Fatalf("response model = %q, want base alias", got)
+			}
+			calls := f.snapshot()
+			if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
+				t.Fatalf("calls = %+v", calls)
+			}
+			call := calls[0]
+			if call.requestedModel != "my-custom-model" || call.serviceTier != tc.usage {
+				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, %s)", call.requestedModel, call.serviceTier, tc.usage)
+			}
+			// The tier stays owed; the OpenAI-compatible Inco target expresses
+			// nothing more, while a native Codex or Claude target would.
+			if call.speedTier != "fast" {
+				t.Fatalf("tier route target owes speed tier %v, want fast", call.speedTier)
+			}
+			if gjson.GetBytes(call.payload, "service_tier").Exists() || gjson.GetBytes(call.payload, "speed").Exists() {
+				t.Fatalf("tier fields reached the route target: %s", call.payload)
+			}
+		})
+	}
+}
+
+func TestModelRouteFastStreamReachesTierTarget(t *testing.T) {
+	alpha := &routeTestExecutor{stream: func(req coreexecutor.Request) []coreexecutor.StreamChunk { return nil }}
+	beta := &routeTestExecutor{stream: func(req coreexecutor.Request) []coreexecutor.StreamChunk {
+		return []coreexecutor.StreamChunk{{Payload: []byte(`data: {"model":"` + req.Model + `"}`)}}
+	}}
 	f := newRouteFixture(t, alpha, beta, testRoutes)
 
-	body, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:fast", []byte(`{"model":"my-custom-model:fast"}`), "")
-	if errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
+	dataChan, _, errChan := f.handler.ExecuteStreamWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast","stream":true}`), "")
+	var chunks []string
+	for chunk := range dataChan {
+		chunks = append(chunks, string(chunk))
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model:fast" {
-		t.Fatalf("response model = %q", got)
+	for errMsg := range errChan {
+		if errMsg != nil {
+			t.Fatalf("stream error: %v", errMsg.Error)
+		}
 	}
 	calls := f.snapshot()
 	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
 		t.Fatalf("calls = %+v", calls)
 	}
-
-	body, _, errMsg = f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model"}`), "")
-	if errMsg != nil {
-		t.Fatalf("unexpected base error: %v", errMsg.Error)
+	if len(chunks) != 1 || !strings.Contains(chunks[0], `"model":"my-custom-model"`) {
+		t.Fatalf("chunks = %q, want base alias", chunks)
 	}
-	if got := gjson.GetBytes(body, "model").String(); got != "my-custom-model" {
-		t.Fatalf("base response model = %q", got)
+}
+
+func TestModelRouteRejectsUnsupportedFloor(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: okBody}, testRoutes)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:ultrafast", []byte(`{"model":"my-custom-model:ultrafast"}`), ""); errMsg == nil || len(f.snapshot()) != 0 {
+		t.Fatal("downgraded ultrafast request")
+	}
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"flex"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	last := calls[len(calls)-1]
+	if last.provider != "openai-compatible-alpha" || last.speedTier != nil || last.serviceTier != "flex" {
+		t.Fatalf("plain call = %+v, want base route, no tier, usage flex", last)
+	}
+	if gjson.GetBytes(last.payload, "service_tier").Exists() {
+		t.Fatalf("service_tier reached the route target: %s", last.payload)
+	}
+}
+
+// Outside model routes, a ":fast" slug becomes the base model plus an owed
+// tier for the executor to express, whichever providers serve the model. A
+// provider's own ":fast" model id (Inco's endpoints) stays an ordinary model.
+func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
+	alpha := &routeTestExecutor{execute: okBody}
+	beta := &routeTestExecutor{execute: okBody}
+	f := newRouteFixture(t, alpha, beta, testRoutes)
+	codex := &routeTestExecutor{id: "codex", mu: f.mu, calls: f.calls, execute: okBody}
+	f.handler.AuthManager.RegisterExecutor(codex)
+	codexAuth := &coreauth.Auth{ID: "route-codex-auth", Provider: "codex", Status: coreauth.StatusActive}
+	if _, err := f.handler.AuthManager.Register(context.Background(), codexAuth); err != nil {
+		t.Fatalf("register codex: %v", err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(codexAuth.ID, "codex", []*registry.ModelInfo{{ID: "gpt-5.5"}})
+	// A second provider for the same model does not change how the slug parses.
+	registry.GetGlobalRegistry().RegisterClient("route-alpha-gpt", "openai-compatible-alpha", []*registry.ModelInfo{{ID: "gpt-5.5"}})
+	t.Cleanup(func() {
+		registry.GetGlobalRegistry().UnregisterClient(codexAuth.ID)
+		registry.GetGlobalRegistry().UnregisterClient("route-alpha-gpt")
+	})
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "gpt-5.5:fast", []byte(`{"model":"gpt-5.5:fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	if len(calls) != 1 || calls[0].model != "gpt-5.5" || calls[0].speedTier != "fast" || calls[0].requestedModel != "gpt-5.5" {
+		t.Fatalf("native slug call = %+v", calls)
+	}
+
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "deepseek-v4.1-flash:fast", []byte(`{"model":"deepseek-v4.1-flash:fast"}`), ""); errMsg != nil {
+		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	calls = f.snapshot()
-	if calls[len(calls)-1].provider != "openai-compatible-alpha" || calls[len(calls)-1].model != "mimo-v2.6-pro" {
-		t.Fatalf("base route did not use its own first target: %+v", calls)
+	last := calls[len(calls)-1]
+	if last.model != "deepseek-v4.1-flash:fast" || last.speedTier != nil || last.serviceTier != "auto" {
+		t.Fatalf("provider :fast id call = %+v", last)
+	}
+
+}
+
+func TestFailedFastRouteCannotFallBackToStandard(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
+		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, `{"error":{"message":"overloaded"}}`)
+	}}, testRoutes)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast"}`), ""); errMsg == nil || len(f.snapshot()) != 1 {
+		t.Fatal("retried a Fast request on a standard endpoint")
 	}
 }
 

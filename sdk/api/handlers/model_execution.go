@@ -28,6 +28,8 @@ type modelExecutionOptions struct {
 	Path                    string
 	// modelRoute is set while executing one target of a configured model route.
 	modelRoute *modelRouteTarget
+	// speedTier is the request's canonical speed tier, resolved once at entry.
+	speedTier requestSpeedTier
 }
 
 // ProtocolExecutionRequest describes a route-level model execution request with explicit protocols.

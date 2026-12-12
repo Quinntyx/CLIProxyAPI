@@ -140,7 +140,7 @@ func TestBurnCalibrationAndTPS(t *testing.T) {
 		t.Fatal("active rate should survive idle time")
 	}
 }
-func TestBurnDeadlineOverridesStickyOnlyWhileUrgent(t *testing.T) {
+func TestUrgencyAloneDoesNotBreakCompetitiveBinding(t *testing.T) {
 	now := time.Now().Truncate(time.Second)
 	b := burnTestController(now)
 	a := &Auth{ID: "burn-A", Provider: "codex"}
@@ -159,19 +159,19 @@ func TestBurnDeadlineOverridesStickyOnlyWhileUrgent(t *testing.T) {
 	if err != nil || first.ID != a.ID {
 		t.Fatalf("cold sticky binding failed: %v", err)
 	}
-	selector := &BurnDeadlineSelector{Fallback: sticky, Controller: b}
+	selector := &PolicySelector{Affinity: sticky, Controller: b}
 	chosen, err := selector.Pick(context.Background(), "codex", "", opts, []*Auth{a, z})
-	if err != nil || chosen.ID != z.ID {
-		t.Fatalf("urgent plan did not override sticky: %v, %+v", err, chosen)
+	if err != nil || chosen.ID != a.ID {
+		t.Fatalf("urgent plan evicted a competitive session: %v, %+v", err, chosen)
 	}
 	b.lastTokenTPS = 11
 	chosen, err = selector.Pick(context.Background(), "codex", "", opts, []*Auth{a, z})
-	if err != nil || chosen.ID != z.ID {
-		t.Fatal("still-urgent burn target must retain routing affinity")
-	}
-	z.Disabled = true
-	chosen, err = selector.Pick(context.Background(), "codex", "", opts, []*Auth{a, z})
 	if err != nil || chosen.ID != a.ID {
+		t.Fatal("warm session should remain bound")
+	}
+	a.Disabled = true
+	chosen, err = selector.Pick(context.Background(), "codex", "", opts, []*Auth{a, z})
+	if err != nil || chosen.ID != z.ID {
 		t.Fatal("disabled burn target must fail over")
 	}
 }
@@ -181,7 +181,7 @@ func TestBurnUnknownRatesDoNotForce(t *testing.T) {
 	a := &Auth{ID: "unknown", Provider: "codex"}
 	a.Quota = burnTestQuota(now, 0, 0, now.Add(time.Minute), now.Add(time.Minute))
 	b.Observe(a, a.Quota, now)
-	if b.chooseForcedLocked([]*Auth{a}, now) != "" {
+	if !b.urgentResetLocked(a, b.lastTokenTPS, now).IsZero() {
 		t.Fatal("uncalibrated rate must not force")
 	}
 }
@@ -313,9 +313,9 @@ func TestBurnUncappedPreflightNeedsNoCredentials(t *testing.T) {
 }
 
 func TestBurnWebSocketRebindsUnavailableAccount(t *testing.T) {
-	b := NewBurnController()
+	m := NewManager(nil, nil, nil)
 	a := &Auth{ID: "retired", Provider: "codex", Disabled: true}
-	if !b.WantsSwitch(a, []*Auth{a}, time.Now(), "gpt-5.5") {
+	if m.CanContinue(context.Background(), a, "gpt-5.5") {
 		t.Fatal("retired websocket account must rebind")
 	}
 }

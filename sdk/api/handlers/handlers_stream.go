@@ -300,15 +300,20 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	if execOptions.modelRoute != nil {
 		originalRequestedModel = execOptions.modelRoute.Alias
 	} else {
+		// Plugin routers see the model as the client sent it; every branch
+		// below runs on the resolved base model and tier.
+		requestedModel := modelName
+		modelName, execOptions.speedTier = h.resolveSpeedTier(modelName, rawJSON)
+		originalRequestedModel = modelName
 		var preparedRoute bool
 		routeDecision, preparedRoute = preparedModelRouteFromContext(ctx, execOptions.SkipRouterPluginID)
 		if !preparedRoute {
-			routeDecision = h.applyModelRouter(ctx, entryProtocol, modelName, rawJSON, true, execOptions)
+			routeDecision = h.applyModelRouter(ctx, entryProtocol, requestedModel, rawJSON, true, execOptions)
 		}
 		if routeDecision == (modelRouteDecision{}) {
 			if targets, ok := h.resolveModelRoute(modelName, execOptions); ok {
 				return h.streamModelRoute(ctx, targets, func(target modelRouteTarget) (<-chan []byte, http.Header, <-chan *interfaces.ErrorMessage) {
-					return h.executeStreamWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, rawJSON, alt, allowImageModel, target.options(execOptions))
+					return h.executeStreamWithAuthManagerFormats(ctx, entryProtocol, exitProtocol, target.Model, modelRouteBody(rawJSON, target.Provider), alt, allowImageModel, target.options(execOptions))
 				})
 			}
 		}
@@ -340,7 +345,7 @@ func (h *BaseAPIHandler) executeStreamWithAuthManagerFormats(ctx context.Context
 	addModelExecutionSourceMetadata(reqMeta, execOptions.InternalSource)
 	applyModelRouteMetadata(reqMeta, execOptions.modelRoute)
 	setReasoningEffortMetadata(reqMeta, entryProtocol, normalizedModel, rawJSON)
-	setServiceTierMetadata(reqMeta, rawJSON)
+	setServiceTierMetadata(reqMeta, rawJSON, execOptions.speedTier)
 	setGenerateMetadata(reqMeta, rawJSON)
 	payload := rawJSON
 	if len(payload) == 0 {

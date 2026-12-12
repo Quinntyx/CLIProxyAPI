@@ -23,7 +23,6 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	coresession "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/session"
-	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	"github.com/tidwall/gjson"
 	"golang.org/x/net/context"
@@ -329,19 +328,18 @@ func setReasoningEffortMetadata(meta map[string]any, handlerType, model string, 
 	meta[coreexecutor.ReasoningEffortMetadataKey] = effort
 }
 
-func setServiceTierMetadata(meta map[string]any, rawJSON []byte) {
+func setServiceTierMetadata(meta map[string]any, rawJSON []byte, tier requestSpeedTier) {
 	if meta == nil {
 		return
 	}
-	serviceTier := coreusage.AutoServiceTier
-	node := gjson.GetBytes(rawJSON, "service_tier")
-	if node.Exists() {
-		value := strings.TrimSpace(node.String())
-		if value != "" {
-			serviceTier = value
-		}
+	usage := tier.usage
+	if usage == "" {
+		usage = bodyServiceTierLabel(rawJSON)
 	}
-	meta[coreexecutor.ServiceTierMetadataKey] = serviceTier
+	meta[coreexecutor.ServiceTierMetadataKey] = usage
+	if tier.apply != "" {
+		meta[coreexecutor.SpeedTierMetadataKey] = tier.apply
+	}
 }
 
 func setGenerateMetadata(meta map[string]any, rawJSON []byte) {
