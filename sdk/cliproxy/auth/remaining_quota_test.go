@@ -127,7 +127,7 @@ func TestBurnWrapperPreservesActualAffinityInspection(t *testing.T) {
 	a := quotaTestAuth("account", false)
 	b.Observe(a, burnTestQuota(now, 0, 0, now.Add(time.Hour), now.Add(24*time.Hour)), now)
 	affinity := NewSessionAffinitySelector(&RoundRobinSelector{})
-	wrapper := &BurnDeadlineSelector{Fallback: affinity, Controller: b}
+	wrapper := &PolicySelector{Affinity: affinity, Controller: b}
 	manager := NewManager(nil, wrapper, nil)
 	if _, err := manager.Register(context.Background(), a); err != nil {
 		t.Fatal(err)
@@ -239,7 +239,7 @@ func TestManagerRemainingQuotaUsesLiveModelEligibilityAndActualBinding(t *testin
 	DefaultBurnController = b
 	t.Cleanup(func() { DefaultBurnController = previous })
 	affinity := NewSessionAffinitySelector(&RoundRobinSelector{})
-	manager := NewManager(nil, &BurnDeadlineSelector{Fallback: affinity, Controller: b}, nil)
+	manager := NewManager(nil, &PolicySelector{Affinity: affinity, Controller: b}, nil)
 	manager.SetPluginScheduler(&inactivePluginScheduler{})
 	a := quotaTestAuth("remaining-model-test", false)
 	a.Quota = burnTestQuota(now, 25, 72, now.Add(time.Hour), now.Add(24*time.Hour))

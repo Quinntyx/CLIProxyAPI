@@ -26,32 +26,19 @@ type configCommit struct {
 }
 
 type routingRuntimeState struct {
-	strategy                 string
 	sessionAffinity          bool
 	sessionAffinityTTL       time.Duration
 	sessionAffinitySubagents bool
-	burnDeadline             bool
 }
 
 func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 	state := routingRuntimeState{
-		strategy:                 "round-robin",
-		sessionAffinityTTL:       time.Hour,
-		sessionAffinitySubagents: true,
+		sessionAffinityTTL: time.Hour,
 	}
 	if cfg == nil {
 		return state
 	}
 
-	switch strings.ToLower(strings.TrimSpace(cfg.Routing.Strategy)) {
-	case "weighted-round-robin", "weightedroundrobin", "wrr":
-		state.strategy = "weighted-round-robin"
-	case "fill-first", "fillfirst", "ff":
-		state.strategy = "fill-first"
-	case "reset-pressure", "resetpressure", "rp":
-		state.strategy = "reset-pressure"
-	}
-	state.burnDeadline = cfg.Routing.BurnDeadline.Enabled
 	state.sessionAffinity = cfg.Routing.SessionAffinity
 	if ttl := strings.TrimSpace(cfg.Routing.SessionAffinityTTL); ttl != "" {
 		if parsed, errParse := time.ParseDuration(ttl); errParse == nil && parsed > 0 {
@@ -68,29 +55,14 @@ func normalizedRoutingRuntimeState(cfg *config.Config) routingRuntimeState {
 }
 
 func newRoutingSelector(state routingRuntimeState) coreauth.Selector {
-	var selector coreauth.Selector
-	switch state.strategy {
-	case "weighted-round-robin":
-		selector = &coreauth.WeightedRoundRobinSelector{}
-	case "fill-first":
-		selector = &coreauth.FillFirstSelector{}
-	case "reset-pressure":
-		selector = &coreauth.ResetPressureSelector{}
-	default:
-		selector = &coreauth.RoundRobinSelector{}
-	}
+	policy := &coreauth.PolicySelector{}
 	if state.sessionAffinity {
-		subagents := state.sessionAffinitySubagents
-		selector = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
-			Fallback:         selector,
+		policy.Affinity = coreauth.NewSessionAffinitySelectorWithConfig(coreauth.SessionAffinityConfig{
 			TTL:              state.sessionAffinityTTL,
-			SubagentAffinity: &subagents,
+			SubagentAffinity: &state.sessionAffinitySubagents,
 		})
 	}
-	if state.burnDeadline {
-		selector = &coreauth.BurnDeadlineSelector{Fallback: selector}
-	}
-	return selector
+	return policy
 }
 
 func (s *Service) applyConfigUpdateWithAuthSynthesis(ctx context.Context, newCfg *config.Config, synthesizeConfigAuths bool) bool {

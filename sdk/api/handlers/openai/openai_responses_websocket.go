@@ -467,7 +467,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		// Burn/cap switches occur only at turn boundaries, before any input is accepted upstream.
 		// A cached delta belongs to the old account: reject it so the client reconnects with FULL context.
 		if pinnedAuthID != "" && h.AuthManager != nil {
-			if current, ok := sessionAuthByID(pinnedAuthID); ok && (!coreauth.DefaultBurnController.RefreshCaps(c.Request.Context(), current) || coreauth.DefaultBurnController.WantsSwitch(current, h.AuthManager.List(), time.Now(), h.SpeedTierDispatchModel(explicitRequestModelName, payload))) {
+			if current, ok := sessionAuthByID(pinnedAuthID); ok && !h.AuthManager.CanContinue(c.Request.Context(), current, h.SpeedTierDispatchModel(explicitRequestModelName, payload)) {
 				forgetPinnedAuth()
 				h.AuthManager.CloseExecutionSession(passthroughSessionID)
 				upstreamMode = responsesWebsocketUpstreamModeUnknown

@@ -501,6 +501,16 @@ func TestManagerExecuteStream_LiveDerivedForceMapping_AllProviders(t *testing.T)
 	}
 }
 
+func TestCreditFallbackCannotBypassSpeedFloor(t *testing.T) {
+	manager, executor := setupForceMappingCreditsFallbackManager(t, "gemini-3-flash-preview", "claude-haiku-4-5-20251001")
+	req := cliproxyexecutor.Request{Model: "claude-haiku-4-5-20251001"}
+	opts := cliproxyexecutor.Options{Metadata: map[string]any{cliproxyexecutor.SpeedTierMetadataKey: "fast"}}
+	manager.tryAntigravityCreditsExecute(t.Context(), req, opts)
+	if models := executor.ExecuteModels(); len(models) > 0 {
+		t.Fatalf("standard-only target received Fast: %v", models)
+	}
+}
+
 func TestManagerExecute_AntigravityCreditsFallbackForceMappingRewritesResponse(t *testing.T) {
 	const (
 		upstreamModel = "gemini-3-flash-preview"

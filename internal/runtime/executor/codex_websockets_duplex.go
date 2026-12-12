@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"github.com/gorilla/websocket"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor/helps"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -180,7 +181,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					turnModel = initialModel
 				}
 				turn = resolveTurn(turnModel, payload)
-				if turn.DispatchModel != initialTurn.DispatchModel {
+				if turn.DispatchModel != initialTurn.DispatchModel || (turn.SpeedTier != "" && !registry.GetGlobalRegistry().ClientSupportsCodexTier(auth.ID, thinking.ParseSuffix(req.Model).ModelName, turn.SpeedTier)) {
 					fail(cliproxyexecutor.NewUpstreamWebsocketReplayRequiredError())
 					return false
 				}

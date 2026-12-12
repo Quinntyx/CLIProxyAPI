@@ -218,14 +218,15 @@ that model: a provider model id such as Inco's `deepseek-v4.1-flash:fast`, or an
 `X:fast` route without an `X` route. Plugin model routers see the request as sent,
 and whatever target they pick runs on the resolved model and tier.
 
-A routed model tries its `X:<tier>` route first and then the `X` route, which also
-serves a tier without its own route; falling back from a tier route is logged.
+The server tries subscription, bundled and purchased resources in that order.
+Within each class it tries `X:<tier>` before `X`. A base target must support
+the requested speed. If no authorized target can serve it, the request fails.
+See [routing](reset-pressure-routing.md) for grants and automatic upgrades.
 Routed requests never carry the client's `speed`, or a `service_tier` that names a
 tier, to a target; a Codex target keeps a non-tier value such as `flex`. Each
 executor writes the tier in its upstream's form: Codex receives
 `service_tier: "priority"`, or `"ultrafast"` where its catalog lists it. Claude
-models with fast mode receive `speed: "fast"`; other Claude models keep only a
-`speed` a native Messages client sent itself. Without a tier, native Messages
+models with fast mode receive `speed: "fast"`. Without a tier, native Messages
 bodies go out as sent, and translated ones lose a `service_tier` Anthropic does not
 accept. OpenAI-compatible
 providers, including a fast endpoint such as Inco's, receive no tier fields from a

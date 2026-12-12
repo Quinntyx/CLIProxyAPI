@@ -348,7 +348,14 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
-// RoutingConfig configures how credentials are selected for requests.
+// BridgeGrant authorizes a finite number of paid attempts for one session.
+type BridgeGrant struct {
+	ID       string    `yaml:"id" json:"id"`
+	Session  string    `yaml:"session" json:"session"`
+	Attempts int       `yaml:"attempts" json:"attempts"`
+	Expires  time.Time `yaml:"expires" json:"expires"`
+}
+
 // BurnDeadlineConfig enables empirical quota-burn deadlines and persistent weekly accounting.
 type BurnDeadlineConfig struct {
 	Enabled           bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
@@ -358,10 +365,12 @@ type BurnDeadlineConfig struct {
 	StateFile         string  `yaml:"state-file,omitempty" json:"state-file,omitempty"`
 }
 
+// RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
+	Resources    map[string]string  `yaml:"resources,omitempty" json:"resources,omitempty"`
+	Bridges      []BridgeGrant      `yaml:"bridges,omitempty" json:"-"`
 	BurnDeadline BurnDeadlineConfig `yaml:"burn-deadline,omitempty" json:"burn-deadline,omitempty"`
-	// Strategy selects the credential selection strategy.
-	// Supported values: "round-robin" (default), "weighted-round-robin", "fill-first", "reset-pressure".
+	// Strategy is retained for config round trips. The service uses one routing policy.
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`
 
 	// SessionAffinity enables universal session-sticky routing for all clients.
@@ -379,7 +388,7 @@ type RoutingConfig struct {
 	// inherit and bind to the parent's upstream credential across all providers (Claude, Codex,
 	// Antigravity, Gemini), maximizing prompt and KV cache reuse.
 	// When false, subagents are distributed across the credential pool via the fallback selector.
-	// Default: true. Ignored when SessionAffinity is false.
+	// Default: false. Ignored when SessionAffinity is false.
 	SessionAffinitySubagents *bool `yaml:"session-affinity-subagents,omitempty" json:"session-affinity-subagents,omitempty"`
 }
 
@@ -530,7 +539,7 @@ type ClaudeKey struct {
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
 
-	// Weight controls proportional selection under weighted-round-robin.
+	// Nonpositive Weight disables selection. Positive weights do not buy additional tickets.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.
 	Weight *int `yaml:"weight,omitempty" json:"weight,omitempty"`
 
@@ -645,7 +654,7 @@ type CodexKey struct {
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
 
-	// Weight controls proportional selection under weighted-round-robin.
+	// Nonpositive Weight disables selection. Positive weights do not buy additional tickets.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.
 	Weight *int `yaml:"weight,omitempty" json:"weight,omitempty"`
 
@@ -763,7 +772,7 @@ type GeminiKey struct {
 	// Higher values are preferred; defaults to 0.
 	Priority int `yaml:"priority,omitempty" json:"priority,omitempty"`
 
-	// Weight controls proportional selection under weighted-round-robin.
+	// Nonpositive Weight disables selection. Positive weights do not buy additional tickets.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.
 	Weight *int `yaml:"weight,omitempty" json:"weight,omitempty"`
 
@@ -889,7 +898,7 @@ type OpenAICompatibilityAPIKey struct {
 	// APIKey is the authentication key for accessing the external API services.
 	APIKey string `yaml:"api-key" json:"api-key"`
 
-	// Weight controls proportional selection under weighted-round-robin.
+	// Nonpositive Weight disables selection. Positive weights do not buy additional tickets.
 	// An omitted value defaults to 1; non-positive values exclude this credential; maximum 1,000,000.
 	Weight *int `yaml:"weight,omitempty" json:"weight,omitempty"`
 

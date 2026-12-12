@@ -136,6 +136,18 @@ func okBody(req coreexecutor.Request) (coreexecutor.Response, error) {
 	return coreexecutor.Response{Payload: []byte(`{"id":"x","object":"chat.completion","model":"` + req.Model + `","choices":[]}`)}, nil
 }
 
+func TestModelRouteTriesQuotaBeforeMeteredTarget(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: okBody}, testRoutes)
+	f.handler.AuthManager.SetSelector(&coreauth.PolicySelector{})
+	cfg := &sdkconfig.Config{}
+	cfg.Routing.Resources = map[string]string{"route-alpha-auth": "bundled"}
+	f.handler.AuthManager.SetConfig(cfg)
+	_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","messages":[]}`), "")
+	if calls := f.snapshot(); errMsg != nil || len(calls) != 1 || calls[0].provider != "beta" {
+		t.Fatalf("expected subscription first: %+v, %v", calls, errMsg)
+	}
+}
+
 func TestModelRouteFallsBackAcrossUnrelatedModelsInOrder(t *testing.T) {
 	alpha := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
 		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, `{"error":{"message":"overloaded"}}`)
@@ -252,31 +264,15 @@ func TestModelRouteFastStreamReachesTierTarget(t *testing.T) {
 	}
 }
 
-// A tier without its own route uses the base route. Route targets still lose
-// the client tier fields, and the tier stays owed so a native target can apply it.
-func TestModelRouteTierWithoutRouteFallsBackToBaseRoute(t *testing.T) {
-	alpha := &routeTestExecutor{execute: okBody}
-	beta := &routeTestExecutor{execute: okBody}
-	f := newRouteFixture(t, alpha, beta, testRoutes)
-
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:ultrafast", []byte(`{"model":"my-custom-model:ultrafast","speed":"fast"}`), ""); errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
+func TestModelRouteRejectsUnsupportedFloor(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: okBody}, testRoutes)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model:ultrafast", []byte(`{"model":"my-custom-model:ultrafast"}`), ""); errMsg == nil || len(f.snapshot()) != 0 {
+		t.Fatal("downgraded ultrafast request")
 	}
-	calls := f.snapshot()
-	if len(calls) != 1 || calls[0].provider != "openai-compatible-alpha" || calls[0].model != "mimo-v2.6-pro" {
-		t.Fatalf("calls = %+v, want base route first target", calls)
-	}
-	if calls[0].speedTier != "ultrafast" || calls[0].requestedModel != "my-custom-model" {
-		t.Fatalf("call = %+v, want owed ultrafast on base alias", calls[0])
-	}
-	if gjson.GetBytes(calls[0].payload, "speed").Exists() {
-		t.Fatalf("tier fields reached the route target: %s", calls[0].payload)
-	}
-
 	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"flex"}`), ""); errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
-	calls = f.snapshot()
+	calls := f.snapshot()
 	last := calls[len(calls)-1]
 	if last.provider != "openai-compatible-alpha" || last.speedTier != nil || last.serviceTier != "flex" {
 		t.Fatalf("plain call = %+v, want base route, no tier, usage flex", last)
@@ -326,22 +322,12 @@ func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 
 }
 
-// A tier route whose targets all fail falls through to the base route, which
-// still owes the tier.
-func TestModelRouteTierRouteFailsOverToBaseRoute(t *testing.T) {
-	alpha := &routeTestExecutor{execute: okBody}
-	beta := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
+func TestFailedFastRouteCannotFallBackToStandard(t *testing.T) {
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
 		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, `{"error":{"message":"overloaded"}}`)
-	}}
-	f := newRouteFixture(t, alpha, beta, testRoutes)
-
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast"}`), ""); errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	calls := f.snapshot()
-	last := calls[len(calls)-1]
-	if calls[0].model != "deepseek-v4.1-flash:fast" || last.provider != "openai-compatible-alpha" || last.speedTier != "fast" {
-		t.Fatalf("calls = %+v, want tier target then base route owing fast", calls)
+	}}, testRoutes)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","service_tier":"fast"}`), ""); errMsg == nil || len(f.snapshot()) != 1 {
+		t.Fatal("retried a Fast request on a standard endpoint")
 	}
 }
 

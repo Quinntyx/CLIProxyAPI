@@ -38,10 +38,9 @@ func serviceTierEntry(id, name, description string) map[string]any {
 	return entry
 }
 
-// modelServiceTiers returns the speed tiers a registered model's upstream
-// offers. Tiers are listed only when every provider serving the model honours
-// them, so a request that lands on any of its credentials gets the tier.
-func modelServiceTiers(modelID string, registration *ModelRegistration) []any {
+// Account discovery is asynchronous. Advertise the union for a single
+// provider, then enforce the requested tier against each account at dispatch.
+func (r *ModelRegistry) modelServiceTiersLocked(modelID string, registration *ModelRegistration) []any {
 	if registration == nil || registration.Info == nil {
 		return nil
 	}
@@ -51,7 +50,34 @@ func modelServiceTiers(modelID string, registration *ModelRegistration) []any {
 	}
 	switch soleProvider(registration) {
 	case "codex":
-		return codexClientServiceTiers(canonical)
+		var fast, ultra, useCatalog bool
+		for id, models := range r.clientModelInfos {
+			info := models[modelID]
+			if info == nil || r.clientProviders[id] != "codex" {
+				continue
+			}
+			if reason, suspended := registration.SuspendedClients[id]; suspended && !strings.EqualFold(reason, "quota") {
+				continue
+			}
+			caps := info.CodexTiers
+			if !caps.Known {
+				useCatalog = true
+				continue
+			}
+			fast = fast || caps.Fast
+			ultra = ultra || caps.Ultrafast
+		}
+		var entries []any
+		if useCatalog {
+			entries = codexClientServiceTiers(canonical)
+		}
+		if fast && !catalogHasTier(entries, servicetier.Fast) {
+			entries = append([]any{serviceTierEntry("priority", "Fast", "")}, entries...)
+		}
+		if ultra && !catalogHasTier(entries, servicetier.Ultrafast) {
+			entries = append(entries, serviceTierEntry("ultrafast", "Ultrafast", ""))
+		}
+		return entries
 	case "claude":
 		if ClaudeSupportsFastMode(canonical) {
 			return []any{serviceTierEntry(servicetier.Fast, speedTierNames[servicetier.Fast], "")}
@@ -66,15 +92,47 @@ func ClaudeSupportsFastMode(model string) bool {
 	return ok
 }
 
-// CodexServiceTier returns the Codex service_tier value for a canonical tier:
-// "ultrafast" where the Codex catalog lists it for the model, otherwise "priority".
-func CodexServiceTier(model, tier string) string {
-	if tier == servicetier.Ultrafast {
-		for _, entry := range codexClientServiceTiers(strings.TrimSpace(model)) {
-			if entryMap, _ := entry.(map[string]any); entryMap["id"] == servicetier.Ultrafast {
-				return servicetier.Ultrafast
-			}
+// CodexTiers distinguishes absent account data from a standard-only model.
+type CodexTiers struct{ Known, Fast, Ultrafast bool }
+
+func (t CodexTiers) supports(tier string) bool {
+	return tier == servicetier.Fast && t.Fast || tier == servicetier.Ultrafast && t.Ultrafast
+}
+
+// ClientSupportsCodexTier prefers model discovery over the shared catalog.
+func (r *ModelRegistry) ClientSupportsCodexTier(client, model, tier string) bool {
+	r.mutex.RLock()
+	info := r.clientModelInfos[client][model]
+	if info != nil && info.CodexTiers.Known {
+		ok := info.CodexTiers.supports(tier)
+		r.mutex.RUnlock()
+		return ok
+	}
+	r.mutex.RUnlock()
+	return CodexSupportsTier(model, tier)
+}
+
+// CodexSupportsTier tests the catalog before translating to a wire value.
+func CodexSupportsTier(model, tier string) bool {
+	return catalogHasTier(codexClientServiceTiers(strings.TrimSpace(model)), tier)
+}
+
+func catalogHasTier(entries []any, tier string) bool {
+	for _, entry := range entries {
+		value, _ := entry.(map[string]any)
+		id, _ := value["id"].(string)
+		if servicetier.FromServiceTier(id) == tier {
+			return true
 		}
+	}
+	return false
+}
+
+// CodexServiceTier serializes an already validated tier. An account can
+// advertise a capability before the shared catalog knows about it.
+func CodexServiceTier(_ string, tier string) string {
+	if tier == servicetier.Ultrafast {
+		return tier
 	}
 	return "priority"
 }

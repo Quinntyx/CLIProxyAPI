@@ -214,6 +214,13 @@ func SetLocalModelCatalogs(local bool) {
 	catalogRuntime.local = local
 }
 
+// RemoteDiscoveryEnabled respects the process-wide offline switch.
+func RemoteDiscoveryEnabled() bool {
+	catalogRuntime.Lock()
+	defer catalogRuntime.Unlock()
+	return !catalogRuntime.local
+}
+
 // StartModelCatalogUpdaters binds process-wide readers to the service lifetime.
 func StartModelCatalogUpdaters(ctx context.Context, sources CatalogSources, home bool) {
 	catalogRuntime.Lock()

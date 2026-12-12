@@ -90,6 +90,30 @@ func serviceTierIDs(model map[string]any) string {
 // Native Codex models list the Codex catalog's tiers and native fast-mode
 // Claude models list fast; a model also served elsewhere lists none, because
 // a request landing on the other provider could not honour the tier.
+func TestCodexDiscoveryCombinesAccountTiers(t *testing.T) {
+	const model = "discovered-only"
+	for _, fastFirst := range []bool{true, false} {
+		r := newTestModelRegistry()
+		for _, fast := range []bool{fastFirst, !fastFirst} {
+			id := "standard"
+			if fast {
+				id = "fast"
+			}
+			r.RegisterClient(id, "codex", []*ModelInfo{{ID: model, CodexTiers: CodexTiers{Known: true, Fast: fast}}})
+		}
+		if got := serviceTierIDs(availableIDs(r, "openai")[model]); got != "priority:Fast" {
+			t.Errorf("fastFirst=%t: got %q", fastFirst, got)
+		}
+		if r.ClientSupportsCodexTier("standard", model, "fast") || !r.ClientSupportsCodexTier("fast", model, "fast") {
+			t.Fatal("account eligibility changed")
+		}
+		r.UnregisterClient("fast")
+		if got := serviceTierIDs(availableIDs(r, "openai")[model]); got != "" {
+			t.Errorf("advertised removed tier %q", got)
+		}
+	}
+}
+
 func TestNativeModelServiceTiers(t *testing.T) {
 	r := newTestModelRegistry()
 	r.RegisterClient("codex-key", "codex", []*ModelInfo{{ID: "gpt-5.5"}, {ID: "gpt-image-2"}, {ID: "gpt-6-sol"}})
@@ -150,8 +174,8 @@ func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
 	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast" {
 		t.Fatalf("before refresh = %q", got)
 	}
-	if got := CodexServiceTier("gpt-5.5", "ultrafast"); got != "priority" {
-		t.Fatalf("CodexServiceTier before refresh = %q, want priority", got)
+	if CodexSupportsTier("gpt-5.5", "ultrafast") {
+		t.Fatal("ultrafast admitted before catalog refresh")
 	}
 
 	var catalog map[string]any
@@ -171,8 +195,8 @@ func TestNativeModelServiceTiersFollowCodexCatalogRefresh(t *testing.T) {
 	if got := serviceTierIDs(availableIDs(r, "openai")["gpt-5.5"]); got != "priority:Fast,ultrafast:Ultrafast" {
 		t.Fatalf("after refresh = %q", got)
 	}
-	if got := CodexServiceTier("gpt-5.5", "ultrafast"); got != "ultrafast" {
-		t.Fatalf("CodexServiceTier after refresh = %q, want ultrafast", got)
+	if !CodexSupportsTier("gpt-5.5", "ultrafast") {
+		t.Fatal("ultrafast unavailable after catalog refresh")
 	}
 }
 

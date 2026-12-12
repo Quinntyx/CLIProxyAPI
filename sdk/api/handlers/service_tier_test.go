@@ -39,9 +39,8 @@ func TestPluginRouterSeesRequestedSpeedTierSlug(t *testing.T) {
 	}
 }
 
-// A plugin router that picks a built-in provider still gets the resolved base
-// model and owed tier.
-func TestPluginRouterProviderDecisionKeepsSpeedTier(t *testing.T) {
+// A plugin cannot promise a tier the selected endpoint does not support.
+func TestPluginRouterProviderDecisionRejectsUnsupportedSpeedTier(t *testing.T) {
 	alpha := &routeTestExecutor{execute: okBody}
 	beta := &routeTestExecutor{execute: okBody}
 	f := newRouteFixture(t, alpha, beta, testRoutes)
@@ -49,12 +48,8 @@ func TestPluginRouterProviderDecisionKeepsSpeedTier(t *testing.T) {
 		return pluginapi.ModelRouteResponse{TargetKind: pluginapi.ModelRouteTargetProvider, Target: "beta"}, true
 	}})
 
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg != nil {
-		t.Fatalf("unexpected error: %v", errMsg.Error)
-	}
-	calls := f.snapshot()
-	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "glm-5.3-flash" || calls[0].speedTier != "fast" {
-		t.Fatalf("calls = %+v", calls)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "glm-5.3-flash:fast", []byte(`{"model":"glm-5.3-flash:fast"}`), ""); errMsg == nil || errMsg.StatusCode != 503 || len(f.snapshot()) != 0 {
+		t.Fatalf("expected tier rejection before dispatch, got %v, calls %v", errMsg, f.snapshot())
 	}
 }
 

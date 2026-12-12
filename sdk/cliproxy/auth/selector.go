@@ -55,7 +55,7 @@ func withWeightedSelectorStateModel(ctx context.Context, selector Selector, rout
 		return ctx
 	}
 	switch selector.(type) {
-	case *WeightedRoundRobinSelector, *ResetPressureSelector:
+	case *WeightedRoundRobinSelector:
 	default:
 		return ctx
 	}

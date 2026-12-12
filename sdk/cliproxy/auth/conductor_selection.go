@@ -620,6 +620,8 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 // or scheduler additionally receives lower priority tiers.
 func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, provider, routeModel string, now time.Time) (priorityAuths, selectorAuths []*Auth, err error) {
 	_, sessionAffinity := selector.(*SessionAffinitySelector)
+	_, adaptive := selector.(*PolicySelector)
+	sessionAffinity = sessionAffinity || adaptive
 	schedulerAcross := m.pluginSchedulerWantsAcrossPrioritiesLocked()
 
 	if !sessionAffinity && !schedulerAcross {
@@ -653,13 +655,22 @@ func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, pr
 	return priorityAuths, selectorAuths, nil
 }
 
+func (m *Manager) pickWithPolicy(selector Selector, ctx context.Context, provider, model string, opts cliproxyexecutor.Options, pool []*Auth) (*Auth, error) {
+	if p, ok := selector.(*PolicySelector); ok {
+		return p.pick(ctx, provider, model, opts, pool, m)
+	}
+	pool = m.spendable(pool, opts)
+	if len(pool) == 0 {
+		return nil, spendingDenied()
+	}
+	return selector.Pick(ctx, provider, model, opts, pool)
+}
+
 func selectionArgForSelector(selector Selector, routeModel string) string {
-	if isBuiltInSelector(selector) {
+	if policy, ok := selector.(*PolicySelector); ok && policy.Affinity == nil {
 		return ""
 	}
-	// Pressure selection also consumes model-resolved candidate snapshots, but
-	// must not use the static scheduler fast path used by other built-ins.
-	if _, resetPressure := selector.(*ResetPressureSelector); resetPressure {
+	if isBuiltInSelector(selector) {
 		return ""
 	}
 	return routeModel
@@ -669,7 +680,7 @@ func selectorContextForAvailableAuths(ctx context.Context, selector Selector, ro
 	ctx = withWeightedSelectorStateModel(ctx, selector, routeModel)
 	if !isBuiltInSelector(selector) {
 		_, sessionAffinity := selector.(*SessionAffinitySelector)
-		_, resetPressure := selector.(*ResetPressureSelector)
+		_, resetPressure := selector.(*PolicySelector)
 		if !sessionAffinity && !resetPressure {
 			return ctx
 		}
@@ -1784,7 +1795,13 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
-		candidates = append(candidates, candidate)
+		if m.supportsRequest(candidate, requestFor(model, opts)) {
+			candidates = append(candidates, candidate)
+		}
+	}
+	if len(candidates) == 0 && requestFor(model, opts).floor != "" {
+		m.mu.RUnlock()
+		return nil, nil, &Error{Code: "tier_unavailable", Message: "no available endpoint supports the requested speed tier", HTTPStatus: 503}
 	}
 	if len(candidates) == 0 {
 		m.mu.RUnlock()
@@ -1798,14 +1815,14 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	m.mu.RUnlock()
 
-	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, available)
+	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, provider, []string{provider}, model, opts, tried, m.spendable(available, opts))
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, []string{provider}, model, opts, tried, errPick)
 		return nil, nil, errPick
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = selector.Pick(selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -2011,7 +2028,7 @@ func (m *Manager) pickNext(ctx context.Context, provider, model string, opts cli
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = provider
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if requestFor(model, opts).floor != "" || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextLegacy(ctx, provider, model, opts, tried)
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
@@ -2126,7 +2143,13 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
-		candidates = append(candidates, candidate)
+		if m.supportsRequest(candidate, requestFor(model, opts)) {
+			candidates = append(candidates, candidate)
+		}
+	}
+	if len(candidates) == 0 && requestFor(model, opts).floor != "" {
+		m.mu.RUnlock()
+		return nil, nil, "", &Error{Code: "tier_unavailable", Message: "no available endpoint supports the requested speed tier", HTTPStatus: 503}
 	}
 	if len(candidates) == 0 {
 		m.mu.RUnlock()
@@ -2140,14 +2163,14 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	m.mu.RUnlock()
 
-	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, available)
+	selected, handled, errPick := m.pickViaPluginScheduler(ctx, pluginScheduler, "mixed", providers, model, opts, tried, m.spendable(available, opts))
 	if errPick != nil {
 		m.warnLogAuthUnavailable(ctx, providers, model, opts, tried, errPick)
 		return nil, nil, "", errPick
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = selector.Pick(selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -2192,7 +2215,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 	opts.Metadata[cliproxyexecutor.SessionAffinityProviderMetadataKey] = "mixed"
 	opts.Metadata[cliproxyexecutor.SessionAffinityModelMetadataKey] = model
 
-	if m.hasPluginScheduler() || !m.useSchedulerFastPath() {
+	if requestFor(model, opts).floor != "" || m.hasPluginScheduler() || !m.useSchedulerFastPath() {
 		return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 	}
 

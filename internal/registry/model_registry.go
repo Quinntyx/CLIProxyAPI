@@ -34,6 +34,7 @@ type NativeCapabilities struct {
 
 // ModelInfo represents information about an available model
 type ModelInfo struct {
+	CodexTiers CodexTiers `json:"-"`
 	// ID is the unique identifier for the model
 	ID string `json:"id"`
 	// MetadataModelID identifies the canonical model used to resolve client metadata.
@@ -1401,7 +1402,7 @@ func (r *ModelRegistry) buildAvailableModelsLocked(handlerType string, now time.
 		model := r.convertModelToMap(registration.Info, handlerType)
 		if model != nil {
 			if handlerType == "openai" {
-				if tiers := modelServiceTiers(modelID, registration); len(tiers) > 0 {
+				if tiers := r.modelServiceTiersLocked(modelID, registration); len(tiers) > 0 {
 					model["service_tiers"] = tiers
 				}
 			}

@@ -14,8 +14,7 @@ func codexAccountPlanType(a *Auth) string {
 }
 
 // codexIdlePreference preserves the uncapped Business subscription for interactive
-// use outside the proxy. BurnDeadlineSelector applies this only when it has no
-// eligible burn target, after quota, cooldown and explicit-priority filtering.
+// use outside the proxy. It is a preference, never an exclusion.
 // Unknown plans retain the baseline tier rather than guessing their identity.
 func codexIdlePreference(a *Auth) int {
 	switch codexAccountPlanType(a) {
@@ -30,21 +29,4 @@ func codexIdlePreference(a *Auth) int {
 		}
 	}
 	return 0
-}
-
-func preferIdleCodexAccounts(auths []*Auth) []*Auth {
-	if len(auths) < 2 {
-		return auths
-	}
-	best := codexIdlePreference(auths[0])
-	for _, a := range auths[1:] {
-		best = min(best, codexIdlePreference(a))
-	}
-	preferred := make([]*Auth, 0, len(auths))
-	for _, a := range auths {
-		if codexIdlePreference(a) == best {
-			preferred = append(preferred, a)
-		}
-	}
-	return preferred
 }

@@ -14,7 +14,7 @@ import (
 
 func TestGetRemainingQuotaResponseDoesNotExposeIdentities(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	manager := coreauth.NewManager(nil, &coreauth.BurnDeadlineSelector{Fallback: coreauth.NewSessionAffinitySelector(&coreauth.RoundRobinSelector{})}, nil)
+	manager := coreauth.NewManager(nil, &coreauth.PolicySelector{Affinity: coreauth.NewSessionAffinitySelector(&coreauth.RoundRobinSelector{})}, nil)
 	a := &coreauth.Auth{ID: "private-account-file", Provider: "codex", Metadata: map[string]any{"account_id": "private-workspace", "access_token": "private-token"}}
 	if _, err := manager.Register(context.Background(), a); err != nil {
 		t.Fatal(err)

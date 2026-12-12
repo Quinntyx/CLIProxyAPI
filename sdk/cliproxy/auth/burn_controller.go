@@ -17,21 +17,20 @@ import (
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
-	exec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 // BurnController keeps private telemetry; it never stores prompts or OAuth tokens.
 // A window's PercentPerToken is empirically calibrated, not a fixed plan allowance.
 type BurnController struct {
-	mu                          sync.Mutex
-	cfg                         config.BurnDeadlineConfig
-	aliases                     map[string]string
-	accounts                    map[string]*BurnAccount
-	history                     []BurnWeek
-	samples                     []burnSample
-	forced                      string
-	forcedReset                 time.Time
+	mu       sync.Mutex
+	cfg      config.BurnDeadlineConfig
+	aliases  map[string]string
+	accounts map[string]*BurnAccount
+	history  []BurnWeek
+	samples  []burnSample
+
 	list                        func() []*Auth
 	quotaObservers              []func(context.Context, *Auth, QuotaState)
 	now                         func() time.Time
@@ -80,8 +79,8 @@ type burnDisk struct {
 	OutputTPS float64                 `json:"output_tps"`
 }
 type BurnStatus struct {
-	Enabled        bool                    `json:"enabled"`
-	ForcedAuth     string                  `json:"forced_auth,omitempty"`
+	Enabled bool `json:"enabled"`
+
 	Threshold      float64                 `json:"threshold"`
 	ActiveTokenTPS float64                 `json:"active_token_tps"`
 	OutputTPS      float64                 `json:"output_tps"`
@@ -401,31 +400,6 @@ func (b *BurnController) CapPermits(a *Auth, now time.Time) bool {
 	b.observeLocked(a.ID, state, a.Quota, now)
 	return b.capPermitsLocked(a, now)
 }
-func (b *BurnController) chooseForcedLocked(auths []*Auth, now time.Time) string {
-	// Preserve routing affinity only while the selected deadline is still urgent.
-	if id := b.forcedEligibleLocked(auths, now); id != "" {
-		return id
-	}
-	tps, _ := b.rates(now)
-	var deadline time.Time
-	forced := ""
-	for _, a := range auths {
-		reset := b.urgentResetLocked(a, tps, now)
-		if !reset.IsZero() && (deadline.IsZero() || reset.Before(deadline)) {
-			forced = a.ID
-			b.forcedReset = reset
-			deadline = reset
-		}
-	}
-	// Revoke the latch when no candidate is urgent: a previously forced account
-	// that stopped being urgent (e.g. its window was exhausted) must not keep
-	// narrowing selection onto a target reset-pressure will refuse.
-	b.forced = forced
-	return forced
-}
-
-// urgentResetLocked is shared by selection and retained-lease validation. A
-// previously forced account is not perpetual authority to bypass session caps.
 func (b *BurnController) urgentResetLocked(a *Auth, tps float64, now time.Time) time.Time {
 	if !b.cfg.Enabled || tps <= 0 || math.IsNaN(tps) || math.IsInf(tps, 0) || a == nil || a.Provider != "codex" || a.Disabled || a.Status == StatusDisabled || !b.capPermitsLocked(a, now) {
 		return time.Time{}
@@ -470,111 +444,12 @@ func (b *BurnController) burnWeekPermitsLocked(state *BurnAccount, now time.Time
 	return w != nil && !w.Closed && !w.Observed.IsZero() && !w.Observed.After(now.Add(time.Minute)) && now.Sub(w.Observed) <= b.maxAge() && w.Reset.After(now) && w.Used < 100
 }
 
-func (b *BurnController) forcedEligibleLocked(auths []*Auth, now time.Time) string {
-	if b.forced == "" {
-		return ""
-	}
-	tps, _ := b.rates(now)
-	for _, a := range auths {
-		if a != nil && a.ID == b.forced {
-			reset := b.urgentResetLocked(a, tps, now)
-			if reset.After(now) && reset.Equal(b.forcedReset) {
-				return b.forced
-			}
-			break
-		}
-	}
-	b.forced = ""
-	b.forcedReset = time.Time{}
-	return ""
-}
-
-// BurnDeadlineSelector wraps affinity, rather than being hidden under a sticky selector.
-type BurnDeadlineSelector struct {
-	Fallback   Selector
-	Controller *BurnController
-}
-
-func (s *BurnDeadlineSelector) Pick(ctx context.Context, provider, model string, opts exec.Options, auths []*Auth) (*Auth, error) {
-	b := s.Controller
-	if b == nil {
-		b = DefaultBurnController
-	}
-	now := b.now()
-	b.mu.Lock()
-	candidates := make([]*Auth, 0, len(auths))
-	for _, a := range auths {
-		if a != nil {
-			b.ensureIdentity(a)
-			state := b.account(a.ID)
-			b.setPolicy(a, state)
-			b.observeLocked(a.ID, state, a.Quota, now)
-			if b.capPermitsLocked(a, now) {
-				candidates = append(candidates, b.effectiveLocked(a, now))
-			}
-		}
-	}
-	id := b.chooseForcedLocked(candidates, now)
-	b.mu.Unlock()
-	available, err := getSelectorAvailableAuths(ctx, candidates, provider, model, now)
-	if err != nil {
-		return nil, err
-	}
-	fallback := s.Fallback
-	if fallback == nil {
-		fallback = &ResetPressureSelector{}
-	}
-	// Drop accounts reset-pressure would refuse (window fully consumed) before
-	// narrowing: an exhausted account must not survive idle-preference filtering
-	// as the sole candidate and starve routing while demoted accounts have
-	// headroom. When every candidate is refused, keep the original set so the
-	// fallback reports the real cooldown deadline.
-	routable := make([]*Auth, 0, len(available))
-	for _, a := range available {
-		if weight, _ := resetPressureWeight(a, provider, now); weight > 0 {
-			routable = append(routable, a)
-		}
-	}
-	if len(routable) > 0 {
-		available = routable
-	}
-	forcedAvailable := false
-	if id != "" {
-		for _, a := range available {
-			if a.ID == id {
-				available = []*Auth{a}
-				forcedAvailable = true
-				break
-			}
-		}
-	}
-	if !forcedAvailable {
-		available = preferIdleCodexAccounts(available)
-	}
-	return fallback.Pick(ctx, provider, model, opts, available)
-}
-func (b *BurnController) WantsSwitch(current *Auth, auths []*Auth, now time.Time, models ...string) bool {
-	if current == nil || current.Provider != "codex" {
-		return false
-	}
-	model := ""
-	if len(models) > 0 {
-		model = models[0]
-	}
-	if blocked, _, _ := isAuthBlockedForModel(current, model, now); blocked || !b.CapPermits(current, now) {
-		return true
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	id := b.chooseForcedLocked(auths, now)
-	return id != "" && id != current.ID
-}
 func (b *BurnController) Snapshot() BurnStatus {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	now := b.now()
 	tps, out := b.rates(now)
-	result := BurnStatus{Enabled: b.cfg.Enabled, ForcedAuth: b.forced, Threshold: b.cfg.Threshold, ActiveTokenTPS: tps, OutputTPS: out, Accounts: map[string]*BurnAccount{}}
+	result := BurnStatus{Enabled: b.cfg.Enabled, Threshold: b.cfg.Threshold, ActiveTokenTPS: tps, OutputTPS: out, Accounts: map[string]*BurnAccount{}}
 	sum, activeSum := 0.0, 0.0
 	for _, w := range b.history {
 		a := b.accounts[w.AuthID]

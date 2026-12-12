@@ -32,7 +32,7 @@ func TestBuiltInSelectorCooldownErrorPreservesRouteModel(t *testing.T) {
 	selectors := map[string]Selector{
 		"round-robin":          &RoundRobinSelector{},
 		"weighted-round-robin": &WeightedRoundRobinSelector{},
-		"reset-pressure":       &ResetPressureSelector{},
+		"reset-pressure":       &PolicySelector{},
 		"fill-first":           &FillFirstSelector{},
 	}
 	for name, selector := range selectors {

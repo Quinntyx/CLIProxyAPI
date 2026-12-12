@@ -9,18 +9,6 @@ import (
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
 
-func TestWeightedRoundRobinRoutingSelector(t *testing.T) {
-	state := normalizedRoutingRuntimeState(&internalconfig.Config{
-		Routing: internalconfig.RoutingConfig{Strategy: "wrr"},
-	})
-	if state.strategy != "weighted-round-robin" {
-		t.Fatalf("strategy = %q, want weighted-round-robin", state.strategy)
-	}
-	if _, ok := newRoutingSelector(state).(*coreauth.WeightedRoundRobinSelector); !ok {
-		t.Fatalf("selector type = %T, want *auth.WeightedRoundRobinSelector", newRoutingSelector(state))
-	}
-}
-
 func TestServiceRejectsInvalidCredentialWeightConfigCommit(t *testing.T) {
 	originalCfg := &internalconfig.Config{}
 	service := &Service{cfg: originalCfg}

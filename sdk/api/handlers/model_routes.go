@@ -2,9 +2,11 @@ package handlers
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
@@ -12,6 +14,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/servicetier"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/thinking"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
 	log "github.com/sirupsen/logrus"
@@ -32,6 +35,7 @@ type modelRouteTarget struct {
 	// TierRoute is the tier whose "<alias>:<tier>" route this target belongs
 	// to, or "" for a base route target.
 	TierRoute string
+	funding   coreauth.FundingPass
 }
 
 // resolveModelRoute returns the ordered targets for a configured alias. A
@@ -74,6 +78,22 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 	// tier; each executor expresses what its upstream can, and an endpoint that
 	// is fast by itself, such as Inco's "<model>:fast", needs nothing more.
 	targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
+	if classes := h.AuthManager.RouteFunding(); len(targets) > 1 && len(classes) > 0 {
+		var ordered []modelRouteTarget
+		for _, target := range targets {
+			passes := classes[target.Provider]
+			if len(passes) == 0 {
+				ordered = append(ordered, target)
+				continue
+			}
+			for _, pass := range passes {
+				target.funding = pass
+				ordered = append(ordered, target)
+			}
+		}
+		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int { return cmp.Compare(a.funding, b.funding) })
+		targets = ordered
+	}
 	return targets, len(targets) > 0
 }
 
@@ -138,6 +158,7 @@ func applyModelRouteMetadata(meta map[string]any, route *modelRouteTarget) {
 	if route == nil || meta == nil {
 		return
 	}
+	route.funding.Apply(meta)
 	meta[coreexecutor.RequestedModelMetadataKey] = route.Alias
 	if len(route.Params) > 0 {
 		meta[coreexecutor.ModelRouteParamsMetadataKey] = route.Params

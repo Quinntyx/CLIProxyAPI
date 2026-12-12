@@ -7,17 +7,14 @@ import (
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
-func TestResetPressureRoutingSelector(t *testing.T) {
-	for _, input := range []string{"reset-pressure", "resetpressure", "rp", " RESET-PRESSURE "} {
+func TestServiceAlwaysUsesRoutingPolicy(t *testing.T) {
+	for _, input := range []string{"", "round-robin", "wrr", "fill-first", "reset-pressure"} {
 		state := normalizedRoutingRuntimeState(&internalconfig.Config{Routing: internalconfig.RoutingConfig{Strategy: input}})
-		if state.strategy != "reset-pressure" {
-			t.Fatalf("strategy(%q) = %q", input, state.strategy)
-		}
-		if _, ok := newRoutingSelector(state).(*coreauth.ResetPressureSelector); !ok {
-			t.Fatalf("selector = %T, want *auth.ResetPressureSelector", newRoutingSelector(state))
+		if _, ok := newRoutingSelector(state).(*coreauth.PolicySelector); !ok {
+			t.Fatalf("selector = %T, want *auth.PolicySelector", newRoutingSelector(state))
 		}
 		state.sessionAffinity = true
-		if _, ok := newRoutingSelector(state).(*coreauth.SessionAffinitySelector); !ok {
+		if p, ok := newRoutingSelector(state).(*coreauth.PolicySelector); !ok || p.Affinity == nil {
 			t.Fatalf("affinity wrapper = %T", newRoutingSelector(state))
 		}
 	}
