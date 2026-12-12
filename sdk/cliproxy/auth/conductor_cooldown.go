@@ -686,6 +686,7 @@ func cooldownQuotaEqual(a, b QuotaState) bool {
 	return a.Exceeded == b.Exceeded &&
 		a.Reason == b.Reason &&
 		a.BackoffLevel == b.BackoffLevel &&
+		a.CooldownWindowMinutes == b.CooldownWindowMinutes &&
 		a.NextRecoverAt.Equal(b.NextRecoverAt)
 }
 
@@ -787,6 +788,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		}
 		now = time.Now()
 		responseHeaders := internallogging.GetResponseHeaders(ctx)
+		previousQuota := auth.Quota
 		modelState := existingModelState(auth, modelKey)
 		var cooldownRecordsBefore []CooldownStateRecord
 		trackCooldownState := m.cooldownStore != nil
@@ -935,7 +937,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 							})
 							if result.CredentialScope && !disableCooling {
 								for _, otherState := range auth.ModelStates {
-									if otherState != nil && otherState != state {
+									if otherState != nil && otherState != state && otherState.Status != StatusDisabled {
 										otherState.Unavailable = true
 										otherState.Status = StatusError
 										otherQuotaNext := credentialNext
@@ -1023,6 +1025,14 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			if modelState != nil {
 				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 			}
+		}
+		if auth.Provider == "codex" && auth.Quota.Reason == "credential_quota" && !previousQuota.NextRecoverAt.Equal(auth.Quota.NextRecoverAt) {
+			// A 429 may carry only Retry-After, replacing the previous window headers.
+			minutes := codexCooldownWindow(auth.Quota.Signals, auth.Quota.NextRecoverAt)
+			if minutes == 0 {
+				minutes = codexCooldownWindow(previousQuota.Signals, auth.Quota.NextRecoverAt)
+			}
+			auth.Quota.CooldownWindowMinutes = minutes
 		}
 
 		_ = m.persist(ctx, auth)
@@ -1403,6 +1413,7 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 	} else {
 		auth.NextRetryAfter = time.Time{}
 	}
+	auth.Quota.CooldownWindowMinutes = 0
 	if quotaExceeded {
 		auth.Quota.Exceeded = true
 		auth.Quota.Reason = "quota"
@@ -1414,10 +1425,7 @@ func updateAggregatedAvailability(auth *Auth, now time.Time) {
 	} else if auth.Quota.Exceeded && auth.Quota.NextRecoverAt.After(now) {
 		// Retain active auth-level quota cooldown
 	} else {
-		auth.Quota.Exceeded = false
-		auth.Quota.Reason = ""
-		auth.Quota.NextRecoverAt = time.Time{}
-		auth.Quota.BackoffLevel = 0
+		applyCooldownFields(&auth.Quota, QuotaState{})
 	}
 }
 
@@ -1461,10 +1469,7 @@ func clearAuthStateOnSuccess(auth *Auth, now time.Time) {
 	auth.Unavailable = false
 	auth.Status = StatusActive
 	auth.StatusMessage = ""
-	auth.Quota.Exceeded = false
-	auth.Quota.Reason = ""
-	auth.Quota.NextRecoverAt = time.Time{}
-	auth.Quota.BackoffLevel = 0
+	applyCooldownFields(&auth.Quota, QuotaState{})
 	auth.LastError = nil
 	auth.NextRetryAfter = time.Time{}
 	auth.UpdatedAt = now
@@ -2314,6 +2319,7 @@ func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Durati
 			auth.StatusMessage = "quota exhausted"
 			auth.Quota.Exceeded = true
 			auth.Quota.Reason = "quota"
+			auth.Quota.CooldownWindowMinutes = 0
 			var next time.Time
 			if !disableCooling {
 				if retryAfter != nil {

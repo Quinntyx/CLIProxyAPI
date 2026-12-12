@@ -3,9 +3,11 @@ package auth
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"time"
 
+	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 )
 
@@ -44,6 +46,112 @@ func TestReconcilePolledQuotaConfirmedRefillRestoresRouting(t *testing.T) {
 	}
 	if got.Quota.Signals["X-Codex-Secondary-Used-Percent"] != "0" {
 		t.Fatalf("fresh observations not applied")
+	}
+}
+
+func TestReconcilePolledQuotaRestoresPropagatedSibling(t *testing.T) {
+	withQuotaCooldownEnabled(t)
+	for _, mode := range []string{"live", "retry_after_only", "restart"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx := context.Background()
+			id := "refill-" + mode
+			const source, sibling = "refill-source", "refill-sibling"
+			reg := registry.GetGlobalRegistry()
+			reg.RegisterClient(id, "codex", []*registry.ModelInfo{{ID: source}, {ID: sibling}})
+			t.Cleanup(func() { reg.UnregisterClient(id) })
+			store := NewFileCooldownStateStore(t.TempDir())
+			newManager := func(q QuotaState) *Manager {
+				m := NewManager(nil, nil, nil)
+				if _, err := m.Register(ctx, &Auth{ID: id, Provider: "codex", Status: StatusActive, Quota: q}); err != nil {
+					t.Fatal(err)
+				}
+				m.SetCooldownStateStore(store)
+				return m
+			}
+			now := time.Now()
+			retry := 48 * time.Hour
+			m := newManager(burnTestQuota(now, 3, 100, now.Add(time.Hour), now.Add(retry)))
+			m.MarkResult(ctx, Result{AuthID: id, Provider: "codex", Model: sibling, Success: true})
+			if mode == "retry_after_only" {
+				ctx = internallogging.WithResponseHeadersHolder(ctx)
+				internallogging.SetResponseHeaders(ctx, http.Header{"Retry-After": {"172800"}})
+			}
+			m.MarkResult(ctx, Result{
+				AuthID: id, Provider: "codex", Model: source, CredentialScope: true, RetryAfter: &retry,
+				Error: &Error{HTTPStatus: 429, Code: "usage_limit_reached", Message: "usage_limit_reached"},
+			})
+			if mode == "restart" {
+				m = newManager(QuotaState{})
+				if err := m.RestoreCooldownStates(ctx); err != nil {
+					t.Fatal(err)
+				}
+			}
+			blocked, _ := m.GetByID(id)
+			if s := blocked.ModelStates[sibling]; s == nil || !s.Unavailable || s.Quota.Reason != "credential_quota" || s.LastError != nil {
+				t.Fatalf("expected propagated cooldown without a local error: %+v", s)
+			}
+			if blocked.Quota.CooldownWindowMinutes != 10080 {
+				t.Fatalf("lost weekly cooldown identity: %d", blocked.Quota.CooldownWindowMinutes)
+			}
+			// Only the five-hour window advanced. Even a below-cap week is not a refill.
+			m.ReconcilePolledQuota(ctx, blocked, burnTestQuota(now, 0, 20, now.Add(5*time.Hour), now.Add(retry)))
+			if stillBlocked, _ := m.GetByID(id); stillBlocked.Generation != blocked.Generation {
+				t.Fatal("five-hour reset released a weekly cooldown")
+			}
+			fresh := burnTestQuota(now, 3, 0, now.Add(5*time.Hour), now.Add(7*24*time.Hour))
+			m.ReconcilePolledQuota(ctx, blocked, fresh)
+			got, _ := m.GetByID(id)
+			for _, model := range []string{source, sibling} {
+				if blocked, _, _ := isAuthBlockedForModel(got, model, time.Now()); blocked || reg.GetModelCount(model) != 1 {
+					t.Errorf("%s still blocked after confirmed refill", model)
+				}
+			}
+			if records, err := store.Load(ctx); err != nil || len(records) != 0 {
+				t.Fatalf("cooldowns after refill: count=%d err=%v", len(records), err)
+			}
+		})
+	}
+}
+
+func TestReconcilePolledQuotaRejectsUnprovenSiblingCooldown(t *testing.T) {
+	for _, tc := range []string{"no_error", "no_window", "model_only", "longer_retry", "different_deadline", "unrelated_error", "disabled"} {
+		t.Run(tc, func(t *testing.T) {
+			now := time.Now()
+			reset := now.Add(48 * time.Hour)
+			q := burnTestQuota(now, 3, 100, now.Add(time.Hour), reset)
+			q.Exceeded, q.Reason, q.NextRecoverAt = true, "credential_quota", reset
+			sibling := &ModelState{Status: StatusError, Unavailable: true, Quota: cooldownFieldsOf(q), NextRetryAfter: reset}
+			a := &Auth{
+				ID: "refill-guard-" + tc, Provider: "codex", Status: StatusError, Unavailable: true,
+				Quota: q, NextRetryAfter: reset, LastError: &Error{HTTPStatus: 429, Code: "usage_limit_reached"},
+				ModelStates: map[string]*ModelState{"sibling": sibling},
+			}
+			switch tc {
+			case "no_error":
+				a.LastError = nil
+			case "no_window":
+				a.Quota.ClearObservationSignals()
+			case "model_only":
+				sibling.Quota.Reason = "quota"
+			case "longer_retry":
+				sibling.NextRetryAfter = reset.Add(time.Hour)
+			case "different_deadline":
+				sibling.Quota.NextRecoverAt = reset.Add(time.Hour)
+			case "unrelated_error":
+				sibling.LastError = &Error{HTTPStatus: 429, Message: "requests per minute"}
+			case "disabled":
+				sibling.Status = StatusDisabled
+			}
+			m := NewManager(nil, nil, nil)
+			before, err := m.Register(context.Background(), a)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.ReconcilePolledQuota(context.Background(), before, burnTestQuota(now, 3, 0, now.Add(5*time.Hour), now.Add(7*24*time.Hour)))
+			if got, _ := m.GetByID(a.ID); got.Generation != before.Generation || !got.ModelStates["sibling"].Unavailable {
+				t.Fatal("refill cleared an unproven sibling cooldown")
+			}
+		})
 	}
 }
 
