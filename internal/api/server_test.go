@@ -3632,3 +3632,71 @@ func TestModelsWithClientVersionApplyPatchRequiresExecutor(t *testing.T) {
 		t.Fatalf("ordinary local catalog changed: %s", recorder.Body.String())
 	}
 }
+
+func TestCodexBackendImageRoutes(t *testing.T) {
+	for _, endpoint := range []string{"generations", "edits"} {
+		t.Run(endpoint, func(t *testing.T) {
+			path := "/backend-api/codex/images/" + endpoint
+			body := `{"prompt":"a cup","background":"opaque","model":"gpt-image-2","quality":"auto","size":"auto"}`
+			if endpoint == "edits" {
+				body = strings.TrimSuffix(body, "}") + `,"images":[{"image_url":"data:image/png;base64,AA=="}]}`
+			}
+			const result = `{"created":1,"data":[{"b64_json":"AA=="}]}`
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				got, err := io.ReadAll(r.Body)
+				if err != nil || r.URL.Path != path || string(got) != body {
+					t.Errorf("upstream %s %s, err=%v", r.URL.Path, got, err)
+				}
+				for key, want := range map[string]string{
+					"Authorization": "Bearer upstream", "Chatgpt-Account-Id": "account",
+					"User-Agent": "T3 Code/0.177.4", "Originator": "T3 Code", "Version": "0.177.4",
+					"X-Codex-Image-Turn-Id": "turn", "X-Codex-Turn-Metadata": `{"turn_id":"turn"}`,
+					"X-OpenAI-Actor-Authorization": "", "Cookie": "", "Accept": "*/*",
+				} {
+					if got := r.Header.Get(key); got != want {
+						t.Errorf("%s = %q, want %q", key, got, want)
+					}
+				}
+				w.Header().Set("X-Codex-Imagegen-Request-Id", "image-id")
+				w.Header().Set("Set-Cookie", "private")
+				_, _ = io.WriteString(w, result)
+			}))
+			defer upstream.Close()
+
+			server := newTestServer(t)
+			manager := server.handlers.AuthManager
+			manager.RegisterExecutor(executor.NewCodexAutoExecutor(server.cfg))
+			credential := &auth.Auth{ID: "codex-images", Provider: "codex", Status: auth.StatusActive,
+				Attributes: map[string]string{"base_url": upstream.URL + "/backend-api/codex", "plan_type": "plus"},
+				Metadata:   map[string]any{"access_token": "upstream", "account_id": "account"}}
+			if _, err := manager.Register(t.Context(), credential); err != nil {
+				t.Fatal(err)
+			}
+			models := registry.GetGlobalRegistry()
+			models.RegisterClient(credential.ID, "codex", []*registry.ModelInfo{{ID: "gpt-image-2"}})
+			defer models.UnregisterClient(credential.ID)
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-OpenAI-Actor-Authorization", "cliproxyapi")
+			rr := httptest.NewRecorder()
+			server.engine.ServeHTTP(rr, req)
+			if rr.Code != http.StatusUnauthorized {
+				t.Fatalf("unauthorized status = %d", rr.Code)
+			}
+			req.Header.Set("Authorization", "Bearer test-key")
+			req.Body = io.NopCloser(strings.NewReader(body))
+			req.Header.Set("Cookie", "client")
+			req.Header.Set("User-Agent", "T3 Code/0.177.4")
+			req.Header.Set("Originator", "T3 Code")
+			req.Header.Set("Version", "0.177.4")
+			req.Header.Set("Accept", "*/*")
+			req.Header.Set("X-Codex-Image-Turn-Id", "turn")
+			req.Header.Set("X-Codex-Turn-Metadata", `{"turn_id":"turn"}`)
+			rr = httptest.NewRecorder()
+			server.engine.ServeHTTP(rr, req)
+			if rr.Code != http.StatusOK || rr.Body.String() != result || rr.Header().Get("X-Codex-Imagegen-Request-Id") != "image-id" || rr.Header().Get("Set-Cookie") != "" {
+				t.Fatalf("image response = %d %v %s", rr.Code, rr.Header(), rr.Body)
+			}
+		})
+	}
+}

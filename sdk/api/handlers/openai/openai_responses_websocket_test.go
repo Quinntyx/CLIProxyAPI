@@ -3369,6 +3369,14 @@ func TestResponsesWebsocketTerminalErrorWrittenOnceAcrossForwardAndDisconnect(t 
 }
 
 func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithoutTranscriptMerge(t *testing.T) {
+	for _, path := range []string{"/v1/responses/ws", "/backend-api/codex/responses"} {
+		t.Run(path, func(t *testing.T) {
+			testCodexWebsocketCompactedRequest(t, path)
+		})
+	}
+}
+
+func testCodexWebsocketCompactedRequest(t *testing.T, path string) {
 	gin.SetMode(gin.TestMode)
 
 	executor := &websocketDirectCaptureExecutor{done: make(chan struct{})}
@@ -3390,14 +3398,14 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 
 	base := handlers.NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, manager)
 	h := NewOpenAIResponsesAPIHandler(base)
-	firstRequest := []byte(`{"type":"response.create","model":"test-model","input":[{"type":"message","role":"user","content":"first"}]}`)
+	firstRequest := []byte(`{"type":"response.create","stream":true,"model":"test-model","input":[{"type":"message","role":"user","content":"first"}]}`)
 	router := gin.New()
-	router.GET("/v1/responses/ws", h.ResponsesWebsocket)
+	router.GET(path, h.ResponsesWebsocket)
 
 	server := httptest.NewServer(router)
 	defer server.Close()
 
-	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + "/v1/responses/ws"
+	wsURL := "ws" + strings.TrimPrefix(server.URL, "http") + path
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {
 		t.Fatalf("dial websocket: %v", err)
@@ -3411,7 +3419,7 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 		t.Fatalf("read first websocket response: %v", errRead)
 	}
 
-	compactedRequest := []byte(`{"type":"response.create","input":[{"type":"compaction_summary","summary":"compressed history"},{"type":"message","role":"user","content":"after compaction"}]}`)
+	compactedRequest := []byte(`{"type":"response.create","stream":true,"input":[{"type":"compaction_summary","summary":"compressed history"},{"type":"message","role":"user","content":"after compaction"}]}`)
 	if errWrite := conn.WriteMessage(websocket.TextMessage, compactedRequest); errWrite != nil {
 		t.Fatalf("write compacted websocket message: %v", errWrite)
 	}
@@ -3428,6 +3436,9 @@ func TestResponsesWebsocketCodexWebsocketPassthroughPassesCompactedRequestWithou
 	payloads := executor.Payloads()
 	if len(payloads) != 2 {
 		t.Fatalf("passthrough payload count = %d, want 2", len(payloads))
+	}
+	if path == "/backend-api/codex/responses" && !bytes.Equal(payloads[0], firstRequest) {
+		t.Fatalf("native first frame = %s, want %s", payloads[0], firstRequest)
 	}
 	if got := gjson.GetBytes(payloads[0], "input").Raw; got != gjson.GetBytes(firstRequest, "input").Raw {
 		t.Fatalf("first passthrough input = %s, want %s", got, gjson.GetBytes(firstRequest, "input").Raw)

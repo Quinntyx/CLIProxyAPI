@@ -1,0 +1,21 @@
+# Codex app-server 0.177.4, including T3 Code. Merge this into config.toml
+# under the CODEX_HOME used by the client, then start a fresh app-server.
+# Use a trusted proxy. Set env_key if the proxy requires a client API key.
+model_provider = "cliproxyapi"
+
+[model_providers.cliproxyapi]
+name = "OpenAI"
+base_url = "http://127.0.0.1:8317/backend-api/codex"
+wire_api = "responses"
+requires_openai_auth = false
+supports_websockets = true
+supports_standalone_web_search = true
+# env_key = "CLIPROXY_API_KEY"
+
+# Codex checks for an actor header before registering its standalone image
+# tool. This public marker selects gateway mode and grants no access. Keep
+# version in sync with the Codex binary. The proxy supplies upstream OAuth.
+http_headers = { "x-openai-actor-authorization" = "cliproxyapi", version = "0.177.4" }
+
+# The same profile works with a /v1 base URL. Enable WebSockets on the
+# selected Codex credential too. Images use HTTP even in a WebSocket turn.

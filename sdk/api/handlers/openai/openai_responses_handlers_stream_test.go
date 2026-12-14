@@ -700,3 +700,19 @@ func TestResponsesSSEFramer_CodexClientFiltersRateLimitsAndTiming(t *testing.T) 
 		t.Fatalf("expected response.completed in output, got: %q", got)
 	}
 }
+
+func TestNativeCodexSSEKeepsCompletionAndMetadata(t *testing.T) {
+	framer := responsesSSEFramer{isCodexClient: true, preserveCompletion: true}
+	for _, frame := range []string{
+		`data: {"type":"codex.response.metadata","headers":{"x-codex-turn-state":"turn"}}`,
+		`data: {"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg"}}`,
+		`data: {"type":"response.completed","response":{"id":"resp","output":[]}}`,
+	} {
+		if got := string(framer.repairFrame([]byte(frame))); got != frame {
+			t.Fatalf("got %q, want %q", got, frame)
+		}
+	}
+	if framer.terminalEvent != "response.completed" {
+		t.Fatal("missing terminal event")
+	}
+}

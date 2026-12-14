@@ -597,6 +597,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			}
 		}
 
+		backendRequest := util.IsCodexBackendRequest(c.FullPath(), c.Request.Header)
 		var requestJSON []byte
 		var updatedLastRequest []byte
 		var errMsg *interfaces.ErrorMessage
@@ -668,6 +669,14 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 			continue
 		}
 
+		// The first create is validated before the upstream socket is pinned.
+		// Keep its original frame when it already has the native shape.
+		if backendRequest && useUpstreamWebsocketPassthrough && !nativeWebsocketPassthrough && !routeOverridesModelResolution &&
+			gjson.GetBytes(payload, "type").String() == wsRequestTypeCreate &&
+			len(lastRequest) == 0 && previousResponseID == "" && gjson.GetBytes(payload, "stream").Type == gjson.True &&
+			gjson.GetBytes(payload, "input").IsArray() {
+			requestJSON = payload
+		}
 		requestJSON = h.prepareCodexMultiAgentV2Tools(c, requestJSON)
 		requestJSON = h.prepareCodexOrphanDelegation(c, requestJSON)
 
@@ -707,7 +716,7 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		lastAttemptedAuthID := pinnedAuthID
 		attemptedUpstreamMode := responsesWebsocketUpstreamModeUnknown
 		selectedAuthObserved := false
-		nativeRequest := util.IsCodexResponsesLiteRequest(payload, c.Request.Header)
+		nativeRequest := backendRequest || util.IsCodexResponsesLiteRequest(payload, c.Request.Header)
 		var preserveNativeOutput atomic.Bool
 		codexDuplexStream.Store(false)
 		pinnedAuthAttempted := false

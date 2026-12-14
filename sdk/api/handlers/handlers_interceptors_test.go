@@ -1754,3 +1754,24 @@ func TestApplyRequestInterceptors_ReadOnlyInterceptorDoesNotReallocatePayload_Is
 		t.Fatal("applyRequestInterceptorsBeforeAuth reallocated opts.OriginalRequest when interceptor did not mutate body")
 	}
 }
+
+func TestNativeImageResponseIDWithInterceptors(t *testing.T) {
+	host := &handlerInterceptorTestHost{}
+	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{}, nil)
+	handler.SetPluginHost(host)
+	apply := func() http.Header {
+		opts := coreexecutor.Options{Headers: http.Header{"X-Codex-Image-Turn-Id": {"turn"}}}
+		raw := http.Header{"X-Codex-Imagegen-Request-Id": {"image-id"}, "Set-Cookie": {"private"}}
+		_, headers := handler.applyResponseInterceptors(t.Context(), "id", "openai-image", "gpt-image-2", "gpt-image-2", opts, raw, nil, nil, nil, nil, http.StatusOK, "", false)
+		return headers
+	}
+	if got := apply(); len(got) != 1 || got.Get("X-Codex-Imagegen-Request-Id") != "image-id" {
+		t.Fatalf("headers after no-op interceptor = %v", got)
+	}
+	host.interceptResponse = func(context.Context, pluginapi.ResponseInterceptRequest) pluginapi.ResponseInterceptResponse {
+		return pluginapi.ResponseInterceptResponse{Headers: http.Header{}}
+	}
+	if got := apply(); len(got) != 0 {
+		t.Fatalf("headers after explicit removal = %v", got)
+	}
+}

@@ -62,8 +62,15 @@ func isCodexOpenAIImageRequest(opts cliproxyexecutor.Options) bool {
 	return codexIsImagesEndpointPath(helps.PayloadRequestPath(opts))
 }
 
+func codexImagePath(path string) string {
+	if strings.HasPrefix(path, "/backend-api/codex/images/") {
+		return "/v1" + strings.TrimPrefix(path, "/backend-api/codex")
+	}
+	return path
+}
+
 func codexIsImagesEndpointPath(path string) bool {
-	path = strings.TrimSpace(path)
+	path = codexImagePath(strings.TrimSpace(path))
 	if path == codexImagesGenerationsPath || path == codexImagesEditsPath {
 		return true
 	}
@@ -320,6 +327,39 @@ func (e *CodexExecutor) executeOpenAIImageStream(ctx context.Context, auth *clip
 	return &cliproxyexecutor.StreamResult{Headers: httpResp.Header.Clone(), Chunks: out}, nil
 }
 
+func (e *CodexExecutor) directImageRequest(ctx context.Context, auth *cliproxyauth.Auth, token, url, model string, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, body []byte, contentType string, stream bool) (*http.Request, []byte, error) {
+	native := strings.HasPrefix(helps.PayloadRequestPath(opts), "/backend-api/codex/images/") || opts.Headers.Get("X-Codex-Image-Turn-Id") != ""
+	var httpReq *http.Request
+	var err error
+	opts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
+	if !native {
+		httpReq, body, err = e.cacheHelper(ctx, opts.SourceFormat, url, req, body)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	body, contentType, err = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), model, "openai", body, contentType, req, opts)
+	if err != nil {
+		return nil, nil, err
+	}
+	if native {
+		httpReq, err = newCodexBackendRequest(ctx, url, body, auth, token, opts.Headers)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		httpReq.Body = io.NopCloser(bytes.NewReader(body))
+		httpReq.ContentLength = int64(len(body))
+		httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
+		applyCodexDirectImageHeaders(httpReq, auth, token, stream, e.cfg, opts.Headers)
+	}
+	applyModelHeaderOverrides(httpReq.Header, model)
+	if contentType != "" {
+		httpReq.Header.Set("Content-Type", contentType)
+	}
+	return httpReq, body, nil
+}
+
 func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, endpointPath string) (resp cliproxyexecutor.Response, err error) {
 	body, contentType, model, errPrepare := codexPrepareDirectOpenAIImageBody(req, opts, false)
 	if errPrepare != nil {
@@ -336,23 +376,9 @@ func (e *CodexExecutor) executeDirectOpenAIImage(ctx context.Context, auth *clip
 	reporter.SetTranslatedReasoningEffort(body, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
-	if errCache != nil {
-		return resp, errCache
-	}
-	payloadOpts := opts
-	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
-	body, contentType, errPrepare = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), model, "openai", body, contentType, req, payloadOpts)
-	if errPrepare != nil {
-		return resp, errPrepare
-	}
-	httpReq.Body = io.NopCloser(bytes.NewReader(body))
-	httpReq.ContentLength = int64(len(body))
-	httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	applyCodexDirectImageHeaders(httpReq, auth, apiKey, false, e.cfg)
-	applyModelHeaderOverrides(httpReq.Header, model)
-	if contentType != "" {
-		httpReq.Header.Set("Content-Type", contentType)
+	httpReq, body, errRequest := e.directImageRequest(ctx, auth, apiKey, url, model, req, opts, body, contentType, false)
+	if errRequest != nil {
+		return resp, errRequest
 	}
 	recordCodexOpenAIImageRequest(ctx, e.cfg, e.Identifier(), auth, url, httpReq.Header.Clone(), body)
 
@@ -403,23 +429,9 @@ func (e *CodexExecutor) executeDirectOpenAIImageStream(ctx context.Context, auth
 	reporter.SetTranslatedReasoningEffort(body, "openai")
 
 	url := strings.TrimSuffix(baseURL, "/") + endpointPath
-	httpReq, body, errCache := e.cacheHelper(ctx, sdktranslator.FromString(codexOpenAIImageSourceFormat), url, req, body)
-	if errCache != nil {
-		return nil, errCache
-	}
-	payloadOpts := opts
-	payloadOpts.SourceFormat = sdktranslator.FromString(codexOpenAIImageSourceFormat)
-	body, contentType, errPrepare = helps.ApplyMediaPayloadConfig(e.cfg, e.Identifier(), model, "openai", body, contentType, req, payloadOpts)
-	if errPrepare != nil {
-		return nil, errPrepare
-	}
-	httpReq.Body = io.NopCloser(bytes.NewReader(body))
-	httpReq.ContentLength = int64(len(body))
-	httpReq.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(body)), nil }
-	applyCodexDirectImageHeaders(httpReq, auth, apiKey, true, e.cfg)
-	applyModelHeaderOverrides(httpReq.Header, model)
-	if contentType != "" {
-		httpReq.Header.Set("Content-Type", contentType)
+	httpReq, body, errRequest := e.directImageRequest(ctx, auth, apiKey, url, model, req, opts, body, contentType, true)
+	if errRequest != nil {
+		return nil, errRequest
 	}
 	recordCodexOpenAIImageRequest(ctx, e.cfg, e.Identifier(), auth, url, httpReq.Header.Clone(), body)
 
@@ -493,7 +505,7 @@ func codexDirectOpenAIImageEndpoint(req cliproxyexecutor.Request, opts cliproxye
 	if codexDirectOpenAIImageModel(req) == "" {
 		return ""
 	}
-	path := helps.PayloadRequestPath(opts)
+	path := codexImagePath(helps.PayloadRequestPath(opts))
 	if strings.HasSuffix(strings.TrimSpace(path), codexImagesGenerationsPath) {
 		return codexDirectImagesGenerations
 	}
@@ -517,7 +529,7 @@ func codexPrepareDirectOpenAIImageBody(req cliproxyexecutor.Request, opts clipro
 
 func codexPrepareDirectOpenAIImagePayload(req cliproxyexecutor.Request, opts cliproxyexecutor.Options, model string, stream bool) ([]byte, string, error) {
 	contentType := opts.Headers.Get("Content-Type")
-	path := strings.TrimSpace(helps.PayloadRequestPath(opts))
+	path := codexImagePath(helps.PayloadRequestPath(opts))
 	if strings.HasSuffix(path, codexImagesEditsPath) {
 		return codexPrepareDirectOpenAIImageEditPayload(req.Payload, model, contentType, stream)
 	}
@@ -725,7 +737,7 @@ func recordCodexOpenAIImageRequest(ctx context.Context, cfg *config.Config, prov
 }
 
 func codexPrepareOpenAIImageRequest(req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (codexOpenAIImagePreparedRequest, error) {
-	path := helps.PayloadRequestPath(opts)
+	path := codexImagePath(helps.PayloadRequestPath(opts))
 	if strings.HasSuffix(path, codexImagesGenerationsPath) {
 		return codexPrepareOpenAIImageGenerationJSON(req.Payload, req.Model)
 	}
