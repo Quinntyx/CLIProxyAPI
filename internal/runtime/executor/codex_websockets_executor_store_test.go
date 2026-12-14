@@ -3,6 +3,8 @@ package executor
 import (
 	"testing"
 
+	"github.com/gorilla/websocket"
+
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -38,4 +40,23 @@ func TestCodexWebsocketsExecutor_CloseAllReleasesSessions(t *testing.T) {
 	}
 
 	exec2.CloseExecutionSession(sessionID)
+}
+
+func TestCodexInterruptBoundToSocketAndResponse(t *testing.T) {
+	conn := &websocket.Conn{}
+	sess := &codexWebsocketSession{conn: conn, interruptConn: conn, interruptID: "r1"}
+	for _, payload := range []string{
+		`{"type":"response.create","response_id":"r1"}`,
+		`{"type":"response.interrupt","response_id":"other"}`,
+		`{"type":"response.interrupt","response_id":"r1","type":"response.create"}`,
+		`{"type":"response.interrupt","response_id":"r1","response_id":"other"}`,
+	} {
+		if err := sess.interrupt([]byte(payload)); err == nil {
+			t.Fatalf("unexpectedly forwarded %s", payload)
+		}
+	}
+	sess.conn = &websocket.Conn{}
+	if err := sess.interrupt([]byte(`{"type":"response.interrupt","response_id":"r1"}`)); err == nil {
+		t.Fatal("interrupt followed a replacement connection")
+	}
 }

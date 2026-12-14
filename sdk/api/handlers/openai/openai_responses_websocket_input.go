@@ -5,11 +5,13 @@ import (
 
 	"github.com/gorilla/websocket"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	"github.com/tidwall/gjson"
 )
 
-// readResponsesWebsocketInput is the only downstream reader in duplex mode.
+// readResponsesWebsocketInput is the only downstream reader when enabled.
+// In per-turn mode only interrupts can bypass the normal dispatch queue.
 // The bounded queue backpressures clients instead of retaining unlimited input.
-func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn) <-chan cliproxyexecutor.WebsocketInput {
+func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc, conn *websocket.Conn, interrupt func([]byte) error) <-chan cliproxyexecutor.WebsocketInput {
 	input := make(chan cliproxyexecutor.WebsocketInput, 16)
 	go func() {
 		defer close(input)
@@ -20,6 +22,13 @@ func readResponsesWebsocketInput(ctx context.Context, cancel context.CancelFunc,
 				return
 			}
 			if kind != websocket.TextMessage && kind != websocket.BinaryMessage {
+				continue
+			}
+			if interrupt != nil && gjson.GetBytes(payload, "type").String() == "response.interrupt" {
+				if errInterrupt := interrupt(payload); errInterrupt != nil {
+					cancel()
+					return
+				}
 				continue
 			}
 			select {

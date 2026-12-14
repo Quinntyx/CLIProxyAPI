@@ -599,26 +599,37 @@ func (h *BaseAPIHandler) applyRequestInterceptorsAfterAuth(ctx context.Context, 
 
 func (h *BaseAPIHandler) applyResponseInterceptors(ctx context.Context, requestID, handlerType, normalizedModel, requestedModel string, opts coreexecutor.Options, rawResponseHeaders, responseHeaders http.Header, originalRequest, requestBody, body []byte, statusCode int, skipPluginID string, passthrough bool) ([]byte, http.Header) {
 	host := h.interceptorHost()
-	if host == nil {
-		return body, responseHeaders
+	finalHeaders := rawResponseHeaders
+	if host != nil {
+		resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
+			RequestID:       requestID,
+			SourceFormat:    handlerType,
+			Model:           normalizedModel,
+			RequestedModel:  requestedModel,
+			Stream:          false,
+			RequestHeaders:  cloneHeader(opts.Headers),
+			ResponseHeaders: cloneHeader(rawResponseHeaders),
+			OriginalRequest: cloneBytes(originalRequest),
+			RequestBody:     cloneBytes(requestBody),
+			Body:            cloneBytes(body),
+			StatusCode:      statusCode,
+			Metadata:        opts.Metadata,
+		}, skipPluginID)
+		finalHeaders = finalInterceptorHeaders(rawResponseHeaders, resp.Headers)
+		responseHeaders = downstreamHeadersAfterInterceptors(rawResponseHeaders, finalHeaders, passthrough)
+		if len(resp.Body) > 0 {
+			body = cloneBytes(resp.Body)
+		}
 	}
-	resp := interceptResponse(ctx, host, pluginapi.ResponseInterceptRequest{
-		RequestID:       requestID,
-		SourceFormat:    handlerType,
-		Model:           normalizedModel,
-		RequestedModel:  requestedModel,
-		Stream:          false,
-		RequestHeaders:  cloneHeader(opts.Headers),
-		ResponseHeaders: cloneHeader(rawResponseHeaders),
-		OriginalRequest: cloneBytes(originalRequest),
-		RequestBody:     cloneBytes(requestBody),
-		Body:            cloneBytes(body),
-		StatusCode:      statusCode,
-		Metadata:        opts.Metadata,
-	}, skipPluginID)
-	responseHeaders = downstreamHeadersAfterInterceptors(rawResponseHeaders, finalInterceptorHeaders(rawResponseHeaders, resp.Headers), passthrough)
-	if len(resp.Body) > 0 {
-		body = cloneBytes(resp.Body)
+	// The native image tool reads its request ID even with general header
+	// forwarding off. Respect any removal by the response interceptor.
+	if !passthrough && handlerType == "openai-image" && opts.Headers.Get("X-Codex-Image-Turn-Id") != "" {
+		if id := FilterUpstreamHeaders(finalHeaders).Get("X-Codex-Imagegen-Request-Id"); id != "" {
+			if responseHeaders == nil {
+				responseHeaders = make(http.Header)
+			}
+			responseHeaders.Set("X-Codex-Imagegen-Request-Id", id)
+		}
 	}
 	return body, responseHeaders
 }

@@ -227,32 +227,44 @@ func (e *CodexExecutor) executeCompact(ctx context.Context, auth *cliproxyauth.A
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	isCompat := e.resolveCodexModelIsCompat(auth, req, baseModel)
-	originalTranslated, body, updatesChanged := translateCodexRequestPairWithUpdateIntent(from, to, baseModel, originalPayload, req.Payload, false, isCompat)
-
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged)
-	if err != nil {
-		return resp, err
-	}
-	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
-	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
-
-	ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body, _ = sjson.DeleteBytes(body, "stream")
-	body = normalizeCodexInstructions(body, helps.IsNativeCodexRequest(req.Payload, opts))
-	body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompat(ctx, "codex executor", body, isCompat)
-	body = normalizeCodexParallelToolCalls(body, opts.Headers)
-	body = helps.NormalizeCodexToolSchemas(body)
-	body, optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, opts.Headers, body, e.cfg, auth, isCompat)
-	reporter.SetTranslatedReasoningEffort(body, to.String())
-
 	url := strings.TrimSuffix(baseURL, "/") + "/responses/compact"
-	httpReq, upstreamBody, err := e.cacheHelper(ctx, from, url, req, body, opts.Headers)
-	if err != nil {
-		return resp, err
+	var body, upstreamBody []byte
+	var httpReq *http.Request
+	var optimizeMultiAgentV2 bool
+	if helps.UseCodexBackendPayload(req, opts) {
+		body = helps.NativeCodexPayload(e.cfg, e.Identifier(), baseModel, to.String(), req, opts)
+		upstreamBody = body
+		httpReq, err = newCodexBackendRequest(ctx, url, body, auth, apiKey, opts.Headers)
+		if err != nil {
+			return resp, err
+		}
+	} else {
+		isCompat := e.resolveCodexModelIsCompat(auth, req, baseModel)
+		originalTranslated, translated, updatesChanged := translateCodexRequestPairWithUpdateIntent(from, to, baseModel, originalPayload, req.Payload, false, isCompat)
+
+		body, err = helps.ApplyRequestThinking(translated, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged)
+		if err != nil {
+			return resp, err
+		}
+		body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+		originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
+
+		ctx = helps.WithPayloadFinalizer(ctx, helps.NewPayloadFinalizer(e.cfg, e.Identifier(), baseModel, to.String(), "", originalTranslated, req, opts))
+		body = helps.SetStringIfDifferent(body, "model", baseModel)
+		body, _ = sjson.DeleteBytes(body, "stream")
+		body = normalizeCodexInstructions(body, helps.IsNativeCodexRequest(req.Payload, opts))
+		body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompat(ctx, "codex executor", body, isCompat)
+		body = normalizeCodexParallelToolCalls(body, opts.Headers)
+		body = helps.NormalizeCodexToolSchemas(body)
+		body, optimizeMultiAgentV2 = helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, opts.Headers, body, e.cfg, auth, isCompat)
+
+		httpReq, upstreamBody, err = e.cacheHelper(ctx, from, url, req, body, opts.Headers)
+		if err != nil {
+			return resp, err
+		}
+		applyCodexHeaders(httpReq, auth, apiKey, false, e.cfg, opts.Headers)
 	}
-	applyCodexHeaders(httpReq, auth, apiKey, false, e.cfg, opts.Headers)
+	reporter.SetTranslatedReasoningEffort(body, to.String())
 	applyCodexRoutingHint(ctx, httpReq.Header, auth, baseModel, upstreamBody, opts.Headers)
 	applyModelHeaderOverrides(httpReq.Header, baseModel)
 	var authID, authLabel, authType, authValue string

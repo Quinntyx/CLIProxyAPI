@@ -111,6 +111,13 @@ func (e *CodexAutoExecutor) CloseExecutionSession(sessionID string) {
 	e.wsExec.CloseExecutionSession(sessionID)
 }
 
+func (e *CodexAutoExecutor) WebsocketInterruptHandler(sessionID string) (func([]byte) error, <-chan []byte) {
+	if e == nil || e.wsExec == nil {
+		return nil, nil
+	}
+	return e.wsExec.WebsocketInterruptHandler(sessionID)
+}
+
 func (e *CodexAutoExecutor) UpstreamDisconnectChan(sessionID string) <-chan error {
 	if e == nil || e.wsExec == nil {
 		return nil

@@ -768,44 +768,53 @@ func (e *CodexWebsocketsExecutor) prepareCodexWebsocketStream(ctx context.Contex
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	isCompat := e.resolveCodexModelIsCompat(auth, req, baseModel)
-	originalTranslated, body, updatesChanged := translateCodexRequestPairWithUpdateIntent(from, to, baseModel, originalPayload, req.Payload, true, isCompat)
-
-	body, err = helps.ApplyRequestThinking(body, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged)
-	if err != nil {
-		return nil, err
-	}
-	body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
-	originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
-
-	finalizePayload := helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts)
-	body = helps.SetStringIfDifferent(body, "model", baseModel)
-	body = normalizeCodexInstructions(body, preserveNativeOutput)
-	if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
-		body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
-	}
-	body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompat(ctx, "codex websockets executor", body, isCompat)
-	body = normalizeCodexWebsocketParallelToolCalls(body, opts.Headers)
-	body = helps.NormalizeCodexToolSchemas(body)
-	multiAgentV2Conflict := helps.HasCodexMultiAgentV2NamespaceConflict(body)
-	body, optimizeMultiAgentV2 := helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, opts.Headers, body, e.cfg, auth, isCompat)
-	body, replayScope, errReplay := applyCodexReasoningReplayCacheRequired(ctx, from, req, opts, body)
-	if errReplay != nil {
-		return nil, errReplay
-	}
-
 	httpURL := strings.TrimSuffix(baseURL, "/") + "/responses"
 	wsURL, err := buildCodexResponsesWebsocketURL(httpURL)
 	if err != nil {
 		return nil, err
 	}
 
-	body, wsHeaders, errPromptCache := applyCodexPromptCacheHeadersWithContext(ctx, from, req, body, opts.Headers)
-	if errPromptCache != nil {
-		return nil, errPromptCache
+	var body []byte
+	var wsHeaders http.Header
+	var replayScope codexReasoningReplayScope
+	var optimizeMultiAgentV2, multiAgentV2Conflict bool
+	if helps.UseCodexBackendPayload(req, opts) {
+		body = helps.NativeCodexPayload(e.cfg, "codex-websockets", baseModel, to.String(), req, opts)
+		wsHeaders = codexBackendHeaders(ctx, auth, apiKey, opts.Headers)
+	} else {
+		isCompat := e.resolveCodexModelIsCompat(auth, req, baseModel)
+		originalTranslated, translated, updatesChanged := translateCodexRequestPairWithUpdateIntent(from, to, baseModel, originalPayload, req.Payload, true, isCompat)
+
+		body, err = helps.ApplyRequestThinking(translated, req, opts, from.String(), to.String(), e.Identifier(), updatesChanged)
+		if err != nil {
+			return nil, err
+		}
+		body = helps.ApplyCodexSpeedTier(body, opts, baseModel)
+		originalTranslated = helps.ApplyCodexSpeedTier(originalTranslated, opts, baseModel)
+
+		finalizePayload := helps.NewPayloadFinalizer(e.cfg, "codex-websockets", baseModel, to.String(), "", originalTranslated, req, opts)
+		body = helps.SetStringIfDifferent(body, "model", baseModel)
+		body = normalizeCodexInstructions(body, preserveNativeOutput)
+		if e.cfg == nil || e.cfg.DisableImageGeneration == config.DisableImageGenerationOff {
+			body = ensureImageGenerationTool(body, baseModel, auth, opts.Headers)
+		}
+		body = sanitizeOpenAIResponsesReasoningEncryptedContentWithCompat(ctx, "codex websockets executor", body, isCompat)
+		body = normalizeCodexWebsocketParallelToolCalls(body, opts.Headers)
+		body = helps.NormalizeCodexToolSchemas(body)
+		multiAgentV2Conflict = helps.HasCodexMultiAgentV2NamespaceConflict(body)
+		body, optimizeMultiAgentV2 = helps.OptimizeCodexMultiAgentV2RequestForAuth(ctx, opts.Headers, body, e.cfg, auth, isCompat)
+		body, replayScope, err = applyCodexReasoningReplayCacheRequired(ctx, from, req, opts, body)
+		if err != nil {
+			return nil, err
+		}
+
+		body, wsHeaders, err = applyCodexPromptCacheHeadersWithContext(ctx, from, req, body, opts.Headers)
+		if err != nil {
+			return nil, err
+		}
+		body = finalizePayload(helps.SanitizeCodexInputItemIDs(body))
+		wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	}
-	body = finalizePayload(helps.SanitizeCodexInputItemIDs(body))
-	wsHeaders = applyCodexWebsocketHeaders(ctx, wsHeaders, auth, apiKey, e.cfg, preserveNativeOutput, opts.Headers)
 	applyCodexRoutingHint(ctx, wsHeaders, auth, baseModel, body, opts.Headers)
 	applyModelHeaderOverrides(wsHeaders, baseModel)
 

@@ -156,6 +156,43 @@ func applyCodexHeaders(r *http.Request, auth *cliproxyauth.Auth, token string, s
 	applyCodexHeadersFromSources(r, auth, token, stream, cfg, ginHeaders)
 }
 
+func newCodexBackendRequest(ctx context.Context, url string, body []byte, auth *cliproxyauth.Auth, token string, client http.Header) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = codexBackendHeaders(ctx, auth, token, client)
+	req.Header.Set("Content-Type", "application/json")
+	return req, nil
+}
+
+// codexBackendHeaders keeps the client turn identity separate from the
+// credential selected by the proxy. Only copy Codex protocol headers.
+func codexBackendHeaders(ctx context.Context, auth *cliproxyauth.Auth, token string, client http.Header) http.Header {
+	headers := make(http.Header)
+	for _, name := range []string{
+		"Accept", "Content-Type", "User-Agent", "Originator", "Version", "OpenAI-Beta",
+		"Session-Id", "Thread-Id", "X-Client-Request-Id", "X-Codex-Window-Id",
+		"X-Codex-Turn-State", "X-Codex-Turn-Metadata", "X-Codex-Image-Turn-Id",
+		"X-Codex-Beta-Features", "X-Codex-Exclude", "X-Codex-Exclude-Stream-Fields",
+		"X-ResponsesAPI-Include-Timing-Metrics", codexResponsesLiteHeader,
+	} {
+		for _, value := range client.Values(name) {
+			headers.Add(name, value)
+		}
+	}
+	if token != "" {
+		headers.Set("Authorization", "Bearer "+token)
+	}
+	if auth != nil {
+		if id, _ := auth.Metadata["account_id"].(string); id != "" && !codexAuthUsesAPIKey(auth) {
+			headers.Set("Chatgpt-Account-Id", id)
+		}
+		util.ApplyCustomHeadersFromAttrs((&http.Request{Header: headers}).WithContext(ctx), auth.Attributes, client)
+	}
+	return headers
+}
+
 // applyModelHeaderOverrides forces models.json config.override_header onto upstream headers.
 func applyModelHeaderOverrides(headers http.Header, modelName string) {
 	if headers == nil {

@@ -22,6 +22,7 @@ import (
 	. "github.com/router-for-me/CLIProxyAPI/v8/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -58,6 +59,7 @@ type responsesSSEFramer struct {
 	terminalError        *interfaces.ErrorMessage
 	failureEvent         string
 	isCodexClient        bool
+	preserveCompletion   bool
 	dataFrames           int
 }
 
@@ -200,6 +202,9 @@ func (f *responsesSSEFramer) repairFrame(frame []byte) []byte {
 		f.terminalEvent = eventType
 	}
 
+	if f.preserveCompletion {
+		return frame
+	}
 	switch eventType {
 	case "response.output_item.done":
 		f.recordOutputItem(payload)
@@ -716,7 +721,10 @@ func (h *OpenAIResponsesAPIHandler) handleStreamingResponse(c *gin.Context, rawJ
 	if isCodexClient {
 		failureEvent = "response.failed"
 	}
-	framer := &responsesSSEFramer{failureEvent: failureEvent, isCodexClient: isCodexClient}
+	framer := &responsesSSEFramer{
+		failureEvent: failureEvent, isCodexClient: isCodexClient,
+		preserveCompletion: util.IsCodexBackendRequest(c.FullPath(), c.Request.Header),
+	}
 	var initialOutput bytes.Buffer
 
 	// Peek at the first complete SSE data frame.
@@ -830,7 +838,7 @@ func isCodexResponsesClientRequest(c *gin.Context) bool {
 	if c == nil || c.Request == nil {
 		return false
 	}
-	if multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
+	if util.IsCodexBackendRequest(c.FullPath(), c.Request.Header) || multiagentv2.IsCodexClientUserAgent(c.GetHeader("User-Agent")) {
 		return true
 	}
 

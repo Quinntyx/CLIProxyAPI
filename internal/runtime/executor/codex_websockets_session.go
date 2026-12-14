@@ -74,6 +74,12 @@ type codexWebsocketSession struct {
 
 	readerConn *websocket.Conn
 
+	// Protected by connMu. Interrupts belong to the socket that created
+	// the response, including the race with its terminal event.
+	interruptConn     *websocket.Conn
+	interruptID       string
+	lateInterruptAcks chan []byte
+
 	upstreamDisconnectOnce    sync.Once
 	upstreamDisconnectCh      chan error
 	upstreamDisconnectErrMu   sync.RWMutex
@@ -583,6 +589,58 @@ func (e *CodexWebsocketsExecutor) getOrCreateSession(sessionID string) *codexWeb
 	return sess
 }
 
+// WebsocketInterruptHandler allows a per-turn router to interrupt the current
+// response without dispatching another turn or selecting another credential.
+func (e *CodexWebsocketsExecutor) WebsocketInterruptHandler(sessionID string) (func([]byte) error, <-chan []byte) {
+	sess := e.getOrCreateSession(sessionID)
+	if sess == nil {
+		return nil, nil
+	}
+	sess.connMu.Lock()
+	defer sess.connMu.Unlock()
+	if sess.lateInterruptAcks == nil {
+		sess.lateInterruptAcks = make(chan []byte, 1)
+	}
+	return sess.interrupt, sess.lateInterruptAcks
+}
+
+// Only an unambiguous control frame can bypass turn routing. Preserve
+// the original bytes, including any future fields, for the upstream.
+func codexInterruptResponseID(payload []byte) string {
+	if !gjson.ValidBytes(payload) {
+		return ""
+	}
+	var kind, id string
+	valid := true
+	gjson.ParseBytes(payload).ForEach(func(key, value gjson.Result) bool {
+		switch key.String() {
+		case "type":
+			valid = kind == "" && value.Type == gjson.String && value.Str == "response.interrupt"
+			kind = value.Str
+		case "response_id":
+			valid = id == "" && value.Type == gjson.String && value.Str != ""
+			id = value.Str
+		}
+		return valid
+	})
+	if !valid || kind == "" {
+		return ""
+	}
+	return id
+}
+
+func (s *codexWebsocketSession) interrupt(payload []byte) error {
+	id := codexInterruptResponseID(payload)
+	s.connMu.Lock()
+	conn := s.conn
+	matches := conn != nil && s.interruptConn == conn && id != "" && id == s.interruptID
+	s.connMu.Unlock()
+	if !matches {
+		return fmt.Errorf("no matching Codex response on this socket")
+	}
+	return writeCodexWebsocketMessage(s, conn, payload)
+}
+
 func (e *CodexWebsocketsExecutor) UpstreamDisconnectChan(sessionID string) <-chan error {
 	sess := e.getOrCreateSession(sessionID)
 	if sess == nil {
@@ -666,6 +724,7 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 	if e == nil || sess == nil || conn == nil {
 		return
 	}
+	terminal := false
 	for {
 		_ = conn.SetReadDeadline(time.Now().Add(codexResponsesWebsocketIdleTimeout))
 		msgType, payload, errRead := conn.ReadMessage()
@@ -714,6 +773,35 @@ func (e *CodexWebsocketsExecutor) readUpstreamLoop(sess *codexWebsocketSession, 
 			eventType := gjson.GetBytes(payload, "type").String()
 			if eventType != "" {
 				sess.setLastEventType(conn, eventType)
+			}
+			switch eventType {
+			case "response.created":
+				terminal = false
+				sess.connMu.Lock()
+				if sess.conn == conn && sess.lateInterruptAcks != nil {
+					sess.interruptConn, sess.interruptID = conn, gjson.GetBytes(payload, "response.id").String()
+				}
+				sess.connMu.Unlock()
+			case "response.completed", "response.done", "response.incomplete":
+				terminal = true
+			case "response.interrupt.accepted", "response.interrupt.failed":
+				// The per-turn reader exits at completion. A racing ack must
+				// still reach Codex before it can reuse the connection.
+				if terminal {
+					sess.connMu.Lock()
+					acks := sess.lateInterruptAcks
+					current := sess.conn == conn
+					sess.connMu.Unlock()
+					if current && acks != nil {
+						select {
+						case acks <- payload:
+						default:
+							e.invalidateUpstreamConn(sess, conn, "unexpected_interrupt_ack", nil)
+							return
+						}
+						continue
+					}
+				}
 			}
 		}
 
