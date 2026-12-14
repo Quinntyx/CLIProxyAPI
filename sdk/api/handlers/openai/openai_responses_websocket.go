@@ -263,22 +263,38 @@ func truncateWebsocketCloseReason(reason string, maxBytes int) string {
 }
 
 // ResponsesWebsocket handles websocket requests for /v1/responses.
-// It accepts `response.create` and `response.append` requests and streams
-// response events back as JSON websocket text messages.
+// Native Codex interrupts stay on the socket that owns the response.
+// New turns still use normal dispatch unless duplex steering is enabled.
 func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 	conn, err := responsesWebsocketUpgrader.Upgrade(c.Writer, c.Request, websocketUpgradeHeaders(c.Request))
 	if err != nil {
 		return
 	}
-	var duplexInput <-chan cliproxyexecutor.WebsocketInput
-	if h != nil && h.Cfg != nil && h.Cfg.CodexResponseSteering && (h.AuthManager == nil || !coreauth.BurnRequiresTurnRouting(h.AuthManager.List())) {
+	passthroughSessionID := uuid.NewString()
+	var input, duplexInput <-chan cliproxyexecutor.WebsocketInput
+	var interrupt func([]byte) error
+	var lateAcks <-chan []byte
+	duplex := h != nil && h.Cfg != nil && h.Cfg.CodexResponseSteering && (h.AuthManager == nil || !coreauth.BurnRequiresTurnRouting(h.AuthManager.List()))
+	if !duplex && h != nil && h.AuthManager != nil && isCodexResponsesClientRequest(c) {
+		type interruptProvider interface {
+			WebsocketInterruptHandler(string) (func([]byte) error, <-chan []byte)
+		}
+		if exec, ok := h.AuthManager.Executor("codex"); ok {
+			if provider, ok := exec.(interruptProvider); ok {
+				interrupt, lateAcks = provider.WebsocketInterruptHandler(passthroughSessionID)
+			}
+		}
+	}
+	if duplex || interrupt != nil {
 		socketCtx, cancelSocket := context.WithCancel(c.Request.Context())
 		defer cancelSocket()
 		c.Request = c.Request.WithContext(socketCtx)
-		duplexInput = readResponsesWebsocketInput(socketCtx, cancelSocket, conn)
+		input = readResponsesWebsocketInput(socketCtx, cancelSocket, conn, interrupt)
+		if duplex {
+			duplexInput = input
+		}
 	}
 	writer := newResponsesWebsocketWriter(conn)
-	passthroughSessionID := uuid.NewString()
 	downstreamSessionKey := websocketDownstreamSessionKey(c.Request)
 	retainResponsesWebsocketToolCaches(downstreamSessionKey)
 	clientIP := websocketClientAddress(c)
@@ -407,11 +423,17 @@ func (h *OpenAIResponsesAPIHandler) ResponsesWebsocket(c *gin.Context) {
 		var msgType int
 		var payload []byte
 		var errReadMessage error
-		if duplexInput == nil {
+		if input == nil {
 			msgType, payload, errReadMessage = conn.ReadMessage()
 		} else {
 			select {
-			case message, ok := <-duplexInput:
+			case ack := <-lateAcks:
+				if errWrite := writeResponsesWebsocketPayload(writer, wsTimelineLog, ack, time.Now()); errWrite != nil {
+					wsTerminateErr = errWrite
+					return
+				}
+				continue
+			case message, ok := <-input:
 				if !ok {
 					return
 				}

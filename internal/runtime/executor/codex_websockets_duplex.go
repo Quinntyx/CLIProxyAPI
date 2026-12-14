@@ -313,6 +313,18 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 					continue
 				}
 				switch gjson.GetBytes(payload, "type").String() {
+				case "response.interrupt":
+					// This control frame has no model input or turn defaults.
+					if codexInterruptResponseID(payload) == "" {
+						if !reject("invalid response.interrupt") {
+							return
+						}
+						continue
+					}
+					if errWrite := writeCodexWebsocketMessage(sess, conn, payload); errWrite != nil {
+						fail(mapCodexWebsocketWriteError(sess, conn, errWrite))
+						return
+					}
 				case "response.steer":
 					// Steering carries business input but must not inherit response.create defaults.
 					steerReq := req

@@ -32,7 +32,7 @@ func HasMeaningfulCodexOutputDelta(eventData []byte) bool {
 // output content (no output items and no non-empty output deltas) was produced.
 func IsCodexTerminalEmptyIncomplete(eventData []byte, outputItemsCount int, sawOutputDelta bool) bool {
 	eventType := gjson.GetBytes(eventData, "type").String()
-	if eventType != "response.incomplete" {
+	if eventType != "response.incomplete" || gjson.GetBytes(eventData, "response.incomplete_details.reason").String() == "interrupted" {
 		return false
 	}
 	// If any non-empty text delta, reasoning delta, or tool argument delta was emitted, content was produced.
