@@ -310,6 +310,11 @@ func codexTerminalErrorIsContextLength(body []byte) bool {
 		strings.Contains(message, "too many tokens")
 }
 
+// A temporary audio failure does not affect text turns on the same account.
+func isCodexAudioProcessingUnavailable(status int, body []byte) bool {
+	return status >= 500 && status < 600 && gjson.GetBytes(body, "error.code").String() == "audio_processing_unavailable"
+}
+
 func newCodexStatusErr(statusCode int, body []byte) statusErr {
 	return newCodexStatusErrWithCooling(statusCode, body, false)
 }
@@ -322,7 +327,11 @@ func newCodexStatusErrWithCooling(statusCode int, body []byte, modelLevelCooling
 		errCode = http.StatusTooManyRequests
 	}
 	body = classifyCodexStatusError(errCode, body)
-	err := statusErr{code: errCode, msg: string(body), credentialScoped: credentialScoped}
+	err := statusErr{
+		code: errCode, msg: string(body),
+		credentialScoped: credentialScoped,
+		requestScoped:    isCodexAudioProcessingUnavailable(errCode, body),
+	}
 	if retryAfter := parseCodexRetryAfter(errCode, body, time.Now()); retryAfter != nil {
 		err.retryAfter = retryAfter
 	}

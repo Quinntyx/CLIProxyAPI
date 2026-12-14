@@ -3700,3 +3700,65 @@ func TestCodexBackendImageRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexAudioFailureLeavesOtherSessionsAvailable(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Error(err)
+		}
+		if strings.Contains(string(body), "input_audio") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = io.WriteString(w, `{"error":{"message":"Audio processing is temporarily unavailable. Please try again.","type":"service_unavailable_error","code":"audio_processing_unavailable"}}`)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, `data: {"type":"response.completed","response":{"id":"resp_ok","object":"response","status":"completed","output":[]}}`+"\n\n")
+	}))
+	defer upstream.Close()
+
+	server := newTestServer(t)
+	manager := server.handlers.AuthManager
+	policy := &auth.PolicySelector{Controller: auth.NewBurnController(), Affinity: auth.NewSessionAffinitySelector(nil)}
+	defer policy.Stop()
+	manager.SetSelector(policy)
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(server.cfg))
+	credential := &auth.Auth{ID: "codex-audio", Provider: "codex", Status: auth.StatusActive,
+		Attributes: map[string]string{"base_url": upstream.URL + "/backend-api/codex", "plan_type": "plus"},
+		Metadata:   map[string]any{"access_token": "upstream", "account_id": "account"}}
+	exhausted := credential.Clone()
+	exhausted.ID = "codex-exhausted"
+	exhausted.Metadata["account_id"] = "other"
+	exhausted.Quota = auth.QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
+		"X-Codex-Primary-Used-Percent": "100", "X-Codex-Primary-Reset-After-Seconds": "8702",
+	}}
+	models := registry.GetGlobalRegistry()
+	for _, account := range []*auth.Auth{credential, exhausted} {
+		if _, err := manager.Register(t.Context(), account); err != nil {
+			t.Fatal(err)
+		}
+		models.RegisterClient(account.ID, "codex", []*registry.ModelInfo{{ID: "gpt-audio-test"}})
+		defer models.UnregisterClient(account.ID)
+	}
+	for _, tc := range []struct {
+		session, content string
+		status           int
+		want             string
+	}{
+		{"audio", `{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}`, 502, "audio_processing_unavailable"},
+		{"text", `{"type":"input_text","text":"hello"}`, 200, "resp_ok"},
+	} {
+		body := `{"model":"gpt-audio-test","stream":true,"input":[{"role":"user","content":[` + tc.content + `]}]}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer test-key")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-OpenAI-Actor-Authorization", "cliproxyapi")
+		req.Header.Set("Session-Id", tc.session)
+		rr := httptest.NewRecorder()
+		server.engine.ServeHTTP(rr, req)
+		if rr.Code != tc.status || !strings.Contains(rr.Body.String(), tc.want) {
+			t.Fatalf("%s session got %d %s", tc.session, rr.Code, rr.Body)
+		}
+	}
+}

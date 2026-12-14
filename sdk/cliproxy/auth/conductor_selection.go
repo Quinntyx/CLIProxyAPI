@@ -655,15 +655,15 @@ func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, pr
 	return priorityAuths, selectorAuths, nil
 }
 
-func (m *Manager) pickWithPolicy(selector Selector, ctx context.Context, provider, model string, opts cliproxyexecutor.Options, pool []*Auth) (*Auth, error) {
+func (m *Manager) pickWithPolicy(selector Selector, ctx context.Context, provider, model string, opts cliproxyexecutor.Options, pool, candidates []*Auth) (*Auth, error) {
 	if p, ok := selector.(*PolicySelector); ok {
-		return p.pick(ctx, provider, model, opts, pool, m)
+		return p.pick(ctx, provider, model, opts, pool, candidates, m)
 	}
 	pool = m.spendable(pool, opts)
 	if len(pool) == 0 {
 		return nil, spendingDenied()
 	}
-	return selector.Pick(ctx, provider, model, opts, pool)
+	return selector.Pick(ctx, provider, selectionArgForSelector(selector, model), opts, pool)
 }
 
 func selectionArgForSelector(selector Selector, routeModel string) string {
@@ -1822,7 +1822,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = m.pickWithPolicy(selector, selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, provider, model, opts, selectorAuths, candidates)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -2170,7 +2170,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = m.pickWithPolicy(selector, selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, "mixed", model, opts, selectorAuths, candidates)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
