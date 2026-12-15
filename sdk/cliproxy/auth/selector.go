@@ -86,10 +86,11 @@ const (
 )
 
 type modelCooldownError struct {
-	model    string
-	resetIn  time.Duration
-	provider string
-	cause    error
+	quotaReset time.Time
+	model      string
+	resetIn    time.Duration
+	provider   string
+	cause      error
 }
 
 // NewModelCooldownError creates an error representing model-level cooldown.
@@ -111,6 +112,12 @@ func newModelCooldownErrorWithCause(model, provider string, resetIn time.Duratio
 		resetIn:  resetIn,
 		cause:    cause,
 	}
+}
+
+// UsageLimitReset distinguishes a confirmed exhausted quota window from
+// transient throttling, which also produces a 429.
+func (e *modelCooldownError) UsageLimitReset() time.Time {
+	return e.quotaReset
 }
 
 func (e *modelCooldownError) IsModelCooldown() bool {
@@ -823,6 +830,18 @@ func (s *FillFirstSelector) Pick(ctx context.Context, provider, model string, op
 	}
 	available = preferCodexWebsocketAuths(ctx, provider, available)
 	return available[0], nil
+}
+
+func hasUsageLimit(a *Auth, model string, now time.Time) bool {
+	if a.Quota.Reason == "credential_quota" && a.Quota.Exceeded && a.Quota.NextRecoverAt.After(now) {
+		return true
+	}
+	state := a.ModelStates[model]
+	if state == nil {
+		state = a.ModelStates[canonicalModelKey(model)]
+	}
+	return state != nil && state.Quota.Exceeded && state.Quota.NextRecoverAt.After(now) && state.LastError != nil &&
+		(state.LastError.Code == "usage_limit_reached" || gjson.Get(state.LastError.Message, "error.type").String() == "usage_limit_reached")
 }
 
 func isAuthBlockedForModel(auth *Auth, model string, now time.Time) (bool, blockReason, time.Time) {

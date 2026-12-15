@@ -922,3 +922,27 @@ func TestWriteErrorResponse_ContextCanceledUses499(t *testing.T) {
 		t.Fatalf("status = %d, want %d", recorder.Code, clienterror.StatusClientClosedRequest)
 	}
 }
+
+func TestCodexUsageLimitBodyExcludesTransientAndPrivateDetails(t *testing.T) {
+	router := gin.New()
+	router.POST("/v1/responses", func(c *gin.Context) {
+		msg := &interfaces.ErrorMessage{StatusCode: 429}
+		for _, err := range []error{
+			coreauth.NewModelCooldownError("m", "codex", time.Minute),
+			errors.New(`{"error":{"type":"rate_limit_exceeded"}}`),
+		} {
+			msg.Error = err
+			if body := CodexUsageLimitBody(c, msg); body != nil {
+				t.Errorf("unexpected quota error for %v: %s", err, body)
+			}
+		}
+		msg.Error = errors.New(`{"error":{"type":"usage_limit_reached","resets_at":1800000000,"message":"private","plan_type":"plus"}}`)
+		body := CodexUsageLimitBody(c, msg)
+		if !bytes.Contains(body, []byte(`"resets_at":1800000000`)) || bytes.Contains(body, []byte("private")) || bytes.Contains(body, []byte("plus")) {
+			t.Errorf("unexpected quota body %s", body)
+		}
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	req.Header.Set("X-OpenAI-Actor-Authorization", "cliproxyapi")
+	router.ServeHTTP(httptest.NewRecorder(), req)
+}

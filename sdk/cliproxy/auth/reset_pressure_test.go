@@ -249,6 +249,9 @@ func TestResetPressureRetryUsesEarliestRecoverableCredential(t *testing.T) {
 			if !ok || cooldown.resetIn != tc.want || cooldown.model != "model" {
 				t.Fatalf("got %v, want model cooldown %v", err, tc.want)
 			}
+			if got := cooldown.UsageLimitReset(); (tc.used == "100" && !got.Equal(now.Add(tc.want))) || (tc.used != "100" && !got.IsZero()) {
+				t.Fatalf("incorrect usage limit reset %v", got)
+			}
 			if got := cooldown.Headers().Get("Retry-After"); got != strconv.Itoa(int(tc.want.Seconds())) {
 				t.Fatalf("Retry-After = %q, want %v", got, tc.want)
 			}

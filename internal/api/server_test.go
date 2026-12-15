@@ -22,6 +22,7 @@ import (
 
 	gin "github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/gorilla/websocket"
 	managementHandlers "github.com/router-for-me/CLIProxyAPI/v8/internal/api/handlers/management"
 	claudemodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/claude/models"
 	codexmodels "github.com/router-for-me/CLIProxyAPI/v8/internal/client/codex/models"
@@ -42,6 +43,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi"
 	log "github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
+	"github.com/tidwall/gjson"
 	"gopkg.in/yaml.v3"
 )
 
@@ -3759,6 +3761,73 @@ func TestCodexAudioFailureLeavesOtherSessionsAvailable(t *testing.T) {
 		server.engine.ServeHTTP(rr, req)
 		if rr.Code != tc.status || !strings.Contains(rr.Body.String(), tc.want) {
 			t.Fatalf("%s session got %d %s", tc.session, rr.Code, rr.Body)
+		}
+	}
+}
+
+func newCodexQuotaTestServer(t *testing.T, model string, reset time.Time) *Server {
+	t.Helper()
+	server := newTestServer(t)
+	manager := server.handlers.AuthManager
+	policy := &auth.PolicySelector{Controller: auth.NewBurnController(), Affinity: auth.NewSessionAffinitySelector(nil)}
+	t.Cleanup(policy.Stop)
+	manager.SetSelector(policy)
+	manager.RegisterExecutor(executor.NewCodexAutoExecutor(server.cfg))
+	credential := &auth.Auth{
+		ID: "codex-quota-test", Provider: "codex", Status: auth.StatusActive,
+		Attributes: map[string]string{"base_url": "http://127.0.0.1:1", "plan_type": "plus", "websockets": "true"},
+		Metadata:   map[string]any{"access_token": "upstream", "account_id": "account"},
+		Quota: auth.QuotaState{ObservedAt: time.Now(), Signals: map[string]string{
+			"X-Codex-Primary-Used-Percent": "100", "X-Codex-Primary-Reset-At": strconv.FormatInt(reset.Unix(), 10),
+		}},
+	}
+	if _, err := manager.Register(t.Context(), credential); err != nil {
+		t.Fatal(err)
+	}
+	models := registry.GetGlobalRegistry()
+	models.RegisterClient(credential.ID, "codex", []*registry.ModelInfo{{ID: model}})
+	t.Cleanup(func() { models.UnregisterClient(credential.ID) })
+	return server
+}
+
+func TestCodexExhaustedQuotaTerminatesHTTPAndWebsocket(t *testing.T) {
+	const model = "gpt-quota-test"
+	reset := time.Now().Add(2 * time.Hour)
+	s := newCodexQuotaTestServer(t, model, reset)
+	ts := httptest.NewServer(s.engine)
+	defer ts.Close()
+	const request = `{"type":"response.create","model":"gpt-quota-test","input":[],"stream":true}`
+	headers := http.Header{"Authorization": {"Bearer test-key"}, "Content-Type": {"application/json"}}
+	for _, path := range []string{"/v1/responses", "/backend-api/codex/responses"} {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(request))
+		req.Header = headers.Clone()
+		if path == "/v1/responses" {
+			rr := httptest.NewRecorder()
+			s.engine.ServeHTTP(rr, req)
+			if rr.Code != 429 || !strings.Contains(rr.Body.String(), "model_cooldown") || rr.Header().Get("Retry-After") == "" {
+				t.Fatalf("compatibility client got %d %s", rr.Code, rr.Body)
+			}
+			req = httptest.NewRequest(http.MethodPost, path, strings.NewReader(request))
+			req.Header = headers.Clone()
+			req.Header.Set("X-OpenAI-Actor-Authorization", "cliproxyapi")
+		}
+		rr := httptest.NewRecorder()
+		s.engine.ServeHTTP(rr, req)
+		if rr.Code != 429 || gjson.Get(rr.Body.String(), "error.type").String() != "usage_limit_reached" || gjson.Get(rr.Body.String(), "error.resets_at").Int() != reset.Unix() || rr.Header().Get("Retry-After") != "" {
+			t.Fatalf("%s got %d %v %s", path, rr.Code, rr.Header(), rr.Body)
+		}
+		conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+path, req.Header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(request)); err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		_, frame, err := conn.ReadMessage()
+		if err != nil || gjson.GetBytes(frame, "type").String() != "error" || gjson.GetBytes(frame, "status").Int() != 429 || gjson.GetBytes(frame, "error").Raw != gjson.Get(rr.Body.String(), "error").Raw {
+			t.Fatalf("%s got WebSocket frame %s, err=%v", path, frame, err)
 		}
 	}
 }

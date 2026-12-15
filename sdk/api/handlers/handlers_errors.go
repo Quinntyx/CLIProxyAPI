@@ -2,15 +2,19 @@ package handlers
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/interfaces"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	"github.com/tidwall/gjson"
 	"golang.org/x/net/context"
 )
 
@@ -113,6 +117,40 @@ func enrichAuthSelectionError(err error, providers []string, model string) error
 	return enriched
 }
 
+// CodexUsageLimitBody returns the terminal error Codex recognizes after
+// routing has exhausted its options. A generic 429 makes Codex retry the
+// entire turn. Keep individual account details out of the pooled response.
+func CodexUsageLimitBody(c *gin.Context, msg *interfaces.ErrorMessage) []byte {
+	if msg == nil || msg.StatusCode != http.StatusTooManyRequests || msg.Error == nil || msg.DirectResponse ||
+		c == nil || c.Request == nil || !util.IsCodexBackendRequest(c.FullPath(), c.Request.Header) {
+		return nil
+	}
+	var reset int64
+	var limit interface{ UsageLimitReset() time.Time }
+	if errors.As(msg.Error, &limit) {
+		when := limit.UsageLimitReset()
+		if when.IsZero() {
+			return nil
+		}
+		reset = when.Unix()
+	} else {
+		upstream := gjson.Get(msg.Error.Error(), "error")
+		if upstream.Get("type").String() != "usage_limit_reached" {
+			return nil
+		}
+		reset = upstream.Get("resets_at").Int()
+		if seconds := upstream.Get("resets_in_seconds").Int(); reset <= 0 && seconds > 0 {
+			reset = time.Now().Unix() + seconds
+		}
+	}
+	limitError := map[string]any{"type": "usage_limit_reached", "message": "The usage limit has been reached"}
+	if reset > 0 {
+		limitError["resets_at"] = reset
+	}
+	body, _ := json.Marshal(map[string]any{"error": limitError})
+	return body
+}
+
 // WriteErrorResponse writes an error message to the response writer using the HTTP status embedded in the message.
 func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.ErrorMessage) {
 	status := http.StatusInternalServerError
@@ -121,6 +159,10 @@ func (h *BaseAPIHandler) WriteErrorResponse(c *gin.Context, msg *interfaces.Erro
 	}
 	if msg != nil && msg.DirectResponse {
 		writeDirectErrorResponse(c, status, msg)
+		return
+	}
+	if body := CodexUsageLimitBody(c, msg); body != nil {
+		writeDirectErrorResponse(c, status, &interfaces.ErrorMessage{Body: body})
 		return
 	}
 	if msg != nil && msg.Error != nil {
