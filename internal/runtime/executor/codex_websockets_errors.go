@@ -52,6 +52,7 @@ func parseCodexWebsocketErrorWithCooling(payload []byte, modelLevelCooling bool)
 		code:             status,
 		msg:              string(out),
 		credentialScoped: isUsageLimit && !modelLevelCooling,
+		requestScoped:    isCodexAudioProcessingUnavailable(status, out),
 	}
 	if retryAfter := parseCodexRetryAfter(status, out, time.Now()); retryAfter != nil {
 		statusError.retryAfter = retryAfter

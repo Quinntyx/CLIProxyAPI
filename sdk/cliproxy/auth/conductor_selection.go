@@ -594,7 +594,15 @@ func (m *Manager) availableAuthsForRouteModelWithPriorityMode(auths []*Auth, pro
 			if resetIn < 0 {
 				resetIn = 0
 			}
-			return nil, newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+			cooldown := newModelCooldownErrorWithCause(routeModel, providerForError, resetIn, lastCandidateErr)
+			cooldown.quotaReset = earliest
+			for _, a := range auths {
+				if !hasUsageLimit(a, m.selectionModelForAuth(a, routeModel), now) {
+					cooldown.quotaReset = time.Time{}
+					break
+				}
+			}
+			return nil, cooldown
 		}
 		if unauthorizedCount == len(auths) && len(auths) > 0 {
 			terminalCause := latestUnauthorizedCandidateError(auths)
@@ -655,15 +663,15 @@ func (m *Manager) availableAuthsForSelector(selector Selector, auths []*Auth, pr
 	return priorityAuths, selectorAuths, nil
 }
 
-func (m *Manager) pickWithPolicy(selector Selector, ctx context.Context, provider, model string, opts cliproxyexecutor.Options, pool []*Auth) (*Auth, error) {
+func (m *Manager) pickWithPolicy(selector Selector, ctx context.Context, provider, model string, opts cliproxyexecutor.Options, pool, candidates []*Auth) (*Auth, error) {
 	if p, ok := selector.(*PolicySelector); ok {
-		return p.pick(ctx, provider, model, opts, pool, m)
+		return p.pick(ctx, provider, model, opts, pool, candidates, m)
 	}
 	pool = m.spendable(pool, opts)
 	if len(pool) == 0 {
 		return nil, spendingDenied()
 	}
-	return selector.Pick(ctx, provider, model, opts, pool)
+	return selector.Pick(ctx, provider, selectionArgForSelector(selector, model), opts, pool)
 }
 
 func selectionArgForSelector(selector Selector, routeModel string) string {
@@ -699,7 +707,9 @@ func restoreModelCooldownErrorModel(err error, requestedModel string) error {
 	if !errors.As(err, &cooldownErr) || cooldownErr == nil || cooldownErr.model != "" {
 		return err
 	}
-	return newModelCooldownErrorWithCause(requestedModel, cooldownErr.provider, cooldownErr.resetIn, cooldownErr.cause)
+	restored := *cooldownErr
+	restored.model = requestedModel
+	return &restored
 }
 
 func latestUnauthorizedCandidateError(auths []*Auth) error {
@@ -1822,7 +1832,7 @@ func (m *Manager) pickNextLegacy(ctx context.Context, provider, model string, op
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = m.pickWithPolicy(selector, selectorCtx, provider, selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, provider, model, opts, selectorAuths, candidates)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)
@@ -2170,7 +2180,7 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 	}
 	if !handled {
 		selectorCtx := selectorContextForAvailableAuths(ctx, selector, model)
-		selected, errPick = m.pickWithPolicy(selector, selectorCtx, "mixed", selectionArgForSelector(selector, model), opts, selectorAuths)
+		selected, errPick = m.pickWithPolicy(selector, selectorCtx, "mixed", model, opts, selectorAuths, candidates)
 		if errPick != nil {
 			if isBuiltInSelector(selector) {
 				errPick = restoreModelCooldownErrorModel(errPick, model)

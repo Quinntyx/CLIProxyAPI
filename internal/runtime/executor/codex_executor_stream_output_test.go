@@ -719,3 +719,20 @@ func TestCodexExecutorExecuteStream_EmptyStreamCompletionOutputUsesOutputItemDon
 		t.Fatalf("response.output[0].content[0].text = %q, want %q; completed=%s", gotContent, "ok", string(completed))
 	}
 }
+
+func TestCodexAudioProcessingUnavailableScope(t *testing.T) {
+	const body = `{"error":{"type":"service_unavailable_error","code":"audio_processing_unavailable","message":"Audio processing is temporarily unavailable."}}`
+	assertRequestScopedTestError(t, newCodexStatusErr(502, []byte(body)))
+	ws, ok := parseCodexWebsocketError([]byte(`{"type":"error","status":502,"body":` + body + `}`))
+	if !ok {
+		t.Fatal("expected WebSocket error")
+	}
+	assertRequestScopedTestError(t, ws)
+	terminal, _, ok := codexTerminalFailureErr([]byte(`{"type":"response.failed","response":` + body + `}`))
+	if !ok {
+		t.Fatal("expected terminal error")
+	}
+	assertRequestScopedTestError(t, terminal)
+	assertNotRequestScopedTestError(t, newCodexStatusErr(429, []byte(body)))
+	assertNotRequestScopedTestError(t, newCodexStatusErr(502, []byte(`{"error":{"type":"service_unavailable_error","code":"upstream_unavailable"}}`)))
+}

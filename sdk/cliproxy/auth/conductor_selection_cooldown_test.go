@@ -814,3 +814,26 @@ func TestErrorWithCause_ErrorDirectFormat(t *testing.T) {
 		t.Fatalf("Error() = %q, want containing upstream error summary", got)
 	}
 }
+
+func TestCodexUsageLimitRequiresConfirmedQuota(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	next := now.Add(time.Hour)
+	manager := NewManager(nil, &PolicySelector{}, nil)
+	a := &Auth{ID: "limited", Provider: "codex", Quota: QuotaState{Exceeded: true, Reason: "credential_quota", NextRecoverAt: next}}
+	b := &Auth{ID: "throttled", Provider: "codex", ModelStates: map[string]*ModelState{
+		"m": {Quota: QuotaState{Exceeded: true, Reason: "quota", NextRecoverAt: next}, LastError: &Error{HTTPStatus: 429, Message: `{"error":{"type":"rate_limit_exceeded"}}`}},
+	}}
+	for _, tc := range []struct {
+		auths []*Auth
+		want  time.Time
+	}{
+		{[]*Auth{a}, next},
+		{[]*Auth{a, b}, time.Time{}},
+	} {
+		_, err := manager.availableAuthsForRouteModel(tc.auths, "codex", "m", now)
+		cooldown, ok := err.(*modelCooldownError)
+		if !ok || !cooldown.UsageLimitReset().Equal(tc.want) {
+			t.Fatalf("got %#v, want usage limit reset %v", err, tc.want)
+		}
+	}
+}

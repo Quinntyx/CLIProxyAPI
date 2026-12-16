@@ -151,10 +151,10 @@ func (b *BurnController) snapshots(pool []*Auth, now time.Time) ([]*Auth, map[st
 }
 
 func (s *PolicySelector) Pick(ctx context.Context, provider, model string, opts exec.Options, auths []*Auth) (*Auth, error) {
-	return s.pick(ctx, provider, model, opts, auths, nil)
+	return s.pick(ctx, provider, model, opts, auths, auths, nil)
 }
 
-func (s *PolicySelector) pick(ctx context.Context, provider, model string, opts exec.Options, auths []*Auth, m *Manager) (*Auth, error) {
+func (s *PolicySelector) pick(ctx context.Context, provider, model string, opts exec.Options, auths, candidates []*Auth, m *Manager) (*Auth, error) {
 	var lease *dispatchLease
 	if ctx != nil {
 		lease, _ = ctx.Value(dispatchLeaseKey{}).(*dispatchLease)
@@ -208,10 +208,18 @@ func (s *PolicySelector) pick(ctx context.Context, provider, model string, opts 
 	}
 	if len(ready) == 0 {
 		if !earliest.IsZero() {
+			quotaLimited := true
+			if len(candidates) > len(available) {
+				earliest, quotaLimited = b.earliestRecovery(m, candidates, model, opts, now, earliest)
+			}
 			if provider == "mixed" {
 				provider = ""
 			}
-			return nil, newModelCooldownError(model, provider, earliest.Sub(now))
+			cooldown := newModelCooldownError(model, provider, earliest.Sub(now))
+			if quotaLimited {
+				cooldown.quotaReset = earliest
+			}
+			return nil, cooldown
 		}
 		return nil, &Error{Code: "auth_unavailable", Message: "no credential within quota caps"}
 	}
@@ -255,6 +263,41 @@ func (s *PolicySelector) pick(ctx context.Context, provider, model string, opts 
 		}
 	}
 	return chosen, err
+}
+
+// The availability pass may have excluded a credential that will recover
+// before the remaining credentials regain quota. Each credential must clear
+// both its local cooldown and any exhausted quota windows before use.
+func (b *BurnController) earliestRecovery(m *Manager, candidates []*Auth, model string, opts exec.Options, now, earliest time.Time) (time.Time, bool) {
+	quotaLimited := true
+	if m != nil {
+		m.mu.RLock()
+		candidates = cloneAuthSlice(candidates)
+		m.mu.RUnlock()
+	}
+	snapshots, _ := b.snapshots(positiveWeightAuths(candidates), now)
+	for _, a := range snapshots {
+		checkModel := model
+		if m != nil {
+			checkModel = m.selectionModelForAuth(a, model)
+		}
+		blocked, _, next := isAuthBlockedForModelState(a, checkModel, now)
+		if !blocked || !next.After(now) || !next.Before(earliest) {
+			continue
+		}
+		if m != nil && len(m.spendable([]*Auth{a}, opts)) == 0 {
+			continue
+		}
+		_, reset := resetPressureWeight(a, a.Provider, now)
+		if reset.After(next) {
+			next = reset
+		}
+		if next.Before(earliest) {
+			earliest = next
+			quotaLimited = reset.After(now) || hasUsageLimit(a, checkModel, now)
+		}
+	}
+	return earliest, quotaLimited
 }
 
 func (s *PolicySelector) Stop() {

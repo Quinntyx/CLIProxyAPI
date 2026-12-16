@@ -219,3 +219,42 @@ func TestResetPressureUsesPrevalidatedAliasCandidates(t *testing.T) {
 		t.Fatal("static scheduler fast path would bypass live reset pressure")
 	}
 }
+
+func TestResetPressureRetryUsesEarliestRecoverableCredential(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	for _, tc := range []struct {
+		name, used  string
+		reset, want time.Duration
+	}{
+		{"transient", "86", 3 * time.Hour, time.Minute},
+		{"also exhausted", "100", time.Hour, time.Hour},
+		{"later reset", "100", 3 * time.Hour, 2 * time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newRoutingSelectorForTest(now)
+			s.Controller = NewBurnController()
+			m := NewManager(nil, s, nil)
+			cooling := pressureTestAuth("cooling", now, tc.used, tc.reset)
+			cooling.Metadata = map[string]any{"access_token": "test"}
+			cooling.ModelStates = map[string]*ModelState{"model": {Unavailable: true, NextRetryAfter: now.Add(time.Minute)}}
+			exhausted := pressureTestAuth("exhausted", now, "100", 2*time.Hour)
+			candidates := []*Auth{cooling, exhausted}
+			_, pool, err := m.availableAuthsForSelector(s, candidates, "mixed", "model", now)
+			if err != nil || len(pool) != 1 || pool[0].ID != exhausted.ID {
+				t.Fatalf("availability pass = %v, %v", pool, err)
+			}
+			ctx := selectorContextForAvailableAuths(t.Context(), s, "model")
+			_, err = m.pickWithPolicy(s, ctx, "mixed", "model", cliproxyexecutor.Options{}, pool, candidates)
+			cooldown, ok := err.(*modelCooldownError)
+			if !ok || cooldown.resetIn != tc.want || cooldown.model != "model" {
+				t.Fatalf("got %v, want model cooldown %v", err, tc.want)
+			}
+			if got := cooldown.UsageLimitReset(); (tc.used == "100" && !got.Equal(now.Add(tc.want))) || (tc.used != "100" && !got.IsZero()) {
+				t.Fatalf("incorrect usage limit reset %v", got)
+			}
+			if got := cooldown.Headers().Get("Retry-After"); got != strconv.Itoa(int(tc.want.Seconds())) {
+				t.Fatalf("Retry-After = %q, want %v", got, tc.want)
+			}
+		})
+	}
+}
