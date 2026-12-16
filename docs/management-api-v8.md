@@ -125,7 +125,7 @@ every built-in or plugin provider with registered credentials. Credentials are
 never returned.
 
 ```json
-{"providers":[{"id":"mistral","name":"mistral","disabled":false,"model_ids":["deepseek-v4.1-flash-1017"],"usage_supported":true}]}
+{"providers":[{"id":"mistral","name":"mistral","disabled":false,"model_ids":["deepseek-v4.1-flash"],"usage_supported":true}]}
 ```
 
 `id` is the stable provider id: the lower-cased `openai-compatibility` name or the
@@ -194,8 +194,8 @@ A model entry in `/v1/models` and `GET /v8/management/models` lists the speed ti
 it supports in `service_tiers`, and has no `service_tiers` field when it has none:
 
 ```json
-{"id": "deepseek-v4.1-flash-1017", "object": "model", "owned_by": "mistral",
- "service_tiers": [{"id": "fast", "name": "Fast"}]}
+{"id": "deepseek-v4.1-flash", "object": "model", "owned_by": "mistral",
+ "service_tiers": [{"id": "ultrafast", "name": "Ultrafast"}]}
 ```
 
 Each tier is `{"id", "name", "description"?}`. Codex models list the tiers of the
@@ -213,24 +213,33 @@ A request asks for a tier either way:
 - body: `service_tier` `fast` or `priority` (Fast), `ultrafast`, or Anthropic
   `speed: "fast"`. `default`, `auto`, `flex` or no field mean no speed tier.
 
-When both are present and disagree, the slug wins. A slug that is itself a model is
-that model: a provider model id such as Inco's `deepseek-v4.1-flash:fast`, or an
-`X:fast` route without an `X` route. Plugin model routers see the request as sent,
-and whatever target they pick runs on the resolved model and tier.
+When both are present and disagree, the slug wins. A provider's own model ID
+ending in `:fast` or `:ultrafast` remains a literal ID, as does an unpaired route.
+Plugin model routers see the original request. Their chosen target runs with
+the resolved model and tier.
 
-The server tries subscription, bundled and purchased resources in that order.
+For DeepSeek V4.1 Flash, request `deepseek-v4.1-flash:ultrafast`
+or send `"service_tier": "ultrafast"` with `deepseek-v4.1-flash`.
+The example route sends `deepseek/deepseek-v4.1-flash-1214` to OpenRouter
+with `service_tier` set to `ultrafast`. It restricts `provider.only` and
+`provider.order` to `fireworks/ultrafast` and disables provider fallback.
+The provider configuration maps the public alias to the current checkpoint.
+
+The server tries subscription capacity before bundled credit. It uses purchased
+credit only when the requested model and tier have no included target.
 Within each class it tries `X:<tier>` before `X`. A base target must support
-the requested speed. If no authorized target can serve it, the request fails.
-See [routing](reset-pressure-routing.md) for grants and automatic upgrades.
+the requested speed. See [routing](reset-pressure-routing.md) for retry
+protection and automatic upgrades.
 Routed requests never carry the client's `speed`, or a `service_tier` that names a
 tier, to a target; a Codex target keeps a non-tier value such as `flex`. Each
 executor writes the tier in its upstream's form: Codex receives
 `service_tier: "priority"`, or `"ultrafast"` where its catalog lists it. Claude
 models with fast mode receive `speed: "fast"`. Without a tier, native Messages
 bodies go out as sent, and translated ones lose a `service_tier` Anthropic does not
-accept. OpenAI-compatible
-providers, including a fast endpoint such as Inco's, receive no tier fields from a
-route and the client's own fields on direct requests. Token counting drops the tier.
+accept. For OpenAI-compatible targets, the proxy strips client tier fields on
+routed requests. A target can declare its upstream tier in `params.service_tier`.
+The executor applies those parameters before user payload rules. Direct requests
+keep the client's fields. Token counting drops the tier.
 On a Responses websocket each follow-up turn is read with its own or its
 inherited model and gets its own tier; a turn that dispatches to a different route
 target than the open upstream connection is replayed. Responses, usage

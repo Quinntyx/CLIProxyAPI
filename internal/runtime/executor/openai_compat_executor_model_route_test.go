@@ -40,16 +40,19 @@ func TestOpenAICompatExecutorModelRouteParamsPrecedeUserPayloadRules(t *testing.
 	auth := &cliproxyauth.Auth{Provider: "openai-compatible-openrouter", Attributes: map[string]string{
 		"base_url": server.URL + "/api/v1", "api_key": "test", "compat_name": "openrouter", "provider_key": "openai-compatible-openrouter",
 	}}
-	params := map[string]any{"provider": map[string]any{
-		"only":            []any{"wafer", "relace"},
-		"order":           []any{"wafer", "relace"},
-		"allow_fallbacks": false,
-	}}
+	params := map[string]any{
+		"service_tier": "ultrafast",
+		"provider": map[string]any{
+			"only":            []any{"fireworks/ultrafast"},
+			"order":           []any{"fireworks/ultrafast"},
+			"allow_fallbacks": false,
+		},
+	}
 	meta := map[string]any{
 		cliproxyexecutor.RequestedModelMetadataKey:   "my-custom-model",
 		cliproxyexecutor.ModelRouteParamsMetadataKey: params,
 	}
-	req := cliproxyexecutor.Request{Model: "deepseek/deepseek-v4.1-flash-1017", Payload: []byte(`{"model":"my-custom-model","messages":[{"role":"user","content":"hi"}]}`)}
+	req := cliproxyexecutor.Request{Model: "deepseek/deepseek-v4.1-flash-1214", Payload: []byte(`{"model":"my-custom-model","messages":[{"role":"user","content":"hi"}]}`)}
 	if _, err := executor.Execute(context.Background(), auth, req, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai"), Metadata: meta}); err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -63,13 +66,16 @@ func TestOpenAICompatExecutorModelRouteParamsPrecedeUserPayloadRules(t *testing.
 		t.Fatalf("upstream bodies = %d, want 2", len(bodies))
 	}
 	for _, body := range bodies {
-		if got := gjson.GetBytes(body, "model").String(); got != "deepseek/deepseek-v4.1-flash-1017" {
+		if got := gjson.GetBytes(body, "model").String(); got != "deepseek/deepseek-v4.1-flash-1214" {
 			t.Fatalf("upstream model = %q; body=%s", got, body)
 		}
-		if got := gjson.GetBytes(body, "provider.only").Raw; got != `["wafer","relace"]` {
+		if got := gjson.GetBytes(body, "service_tier").String(); got != "ultrafast" {
+			t.Fatalf("service_tier = %q, want ultrafast", got)
+		}
+		if got := gjson.GetBytes(body, "provider.only").Raw; got != `["fireworks/ultrafast"]` {
 			t.Fatalf("provider.only = %s; body=%s", got, body)
 		}
-		if got := gjson.GetBytes(body, "provider.order").Raw; got != `["wafer","relace"]` {
+		if got := gjson.GetBytes(body, "provider.order").Raw; got != `["fireworks/ultrafast"]` {
 			t.Fatalf("provider.order = %s; body=%s", got, body)
 		}
 		// The user override targeting the alias is applied last and wins.

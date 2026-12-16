@@ -348,14 +348,6 @@ type QuotaExceeded struct {
 	AntigravityCredits bool `yaml:"antigravity-credits" json:"antigravity-credits"`
 }
 
-// BridgeGrant authorizes a finite number of paid attempts for one session.
-type BridgeGrant struct {
-	ID       string    `yaml:"id" json:"id"`
-	Session  string    `yaml:"session" json:"session"`
-	Attempts int       `yaml:"attempts" json:"attempts"`
-	Expires  time.Time `yaml:"expires" json:"expires"`
-}
-
 // BurnDeadlineConfig enables empirical quota-burn deadlines and persistent weekly accounting.
 type BurnDeadlineConfig struct {
 	Enabled           bool    `yaml:"enabled,omitempty" json:"enabled,omitempty"`
@@ -368,7 +360,6 @@ type BurnDeadlineConfig struct {
 // RoutingConfig configures how credentials are selected for requests.
 type RoutingConfig struct {
 	Resources    map[string]string  `yaml:"resources,omitempty" json:"resources,omitempty"`
-	Bridges      []BridgeGrant      `yaml:"bridges,omitempty" json:"-"`
 	BurnDeadline BurnDeadlineConfig `yaml:"burn-deadline,omitempty" json:"burn-deadline,omitempty"`
 	// Strategy is retained for config round trips. The service uses one routing policy.
 	Strategy string `yaml:"strategy,omitempty" json:"strategy,omitempty"`

@@ -473,6 +473,11 @@ func ExtractSessionInfo(headers http.Header, payload []byte, metadata map[string
 	}
 
 	// 5. OpenCode / Pi Slot / Task / Generic Headers
+	if sid := sessionHeaderValue(headers, "X-Opencode-Session"); sid != "" {
+		info.ClientType = "opencode"
+		info.SessionID = "opencode:" + sid
+		return finalizeSessionInfo(info)
+	}
 	if sid := sessionHeaderValue(headers, "X-Session-ID"); sid != "" {
 		info.ClientType = "generic"
 		info.SessionID = "header:" + sid

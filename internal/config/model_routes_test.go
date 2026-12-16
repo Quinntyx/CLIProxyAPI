@@ -19,8 +19,8 @@ model-routes:
             allow_fallbacks: false
   - alias: my-custom-model:fast
     targets:
-      - provider: inco
-        model: deepseek-v4.1-flash:fast
+      - provider: vendor
+        model: vendor-model:fast
   - alias: my-custom-model
     targets:
       - provider: ignored
@@ -49,7 +49,7 @@ func TestModelRoutesLoadFromV8AndPassStrictValidation(t *testing.T) {
 		t.Fatalf("params = %s (%v)", params, err)
 	}
 	fast, ok := cfg.LookupModelRoute("my-custom-model:fast")
-	if !ok || len(fast.Targets) != 1 || fast.Targets[0].Provider != "inco" {
+	if !ok || len(fast.Targets) != 1 || fast.Targets[0].Provider != "vendor" {
 		t.Fatalf("colon route = %+v", fast)
 	}
 	if _, ok := cfg.LookupModelRoute("no-targets"); ok {

@@ -355,6 +355,7 @@ func hasExplicitSession(headers map[string][]string, payload []byte) bool {
 		"X-Openai-Subagent",
 		"X-Http-Session-Id",
 		"X-Session-ID",
+		"X-Opencode-Session",
 		"X-Session-Affinity",
 		"X-Parent-Session-ID",
 		"X-Parent-Session-Id",

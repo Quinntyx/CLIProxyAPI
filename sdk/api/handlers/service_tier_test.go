@@ -5,7 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 
@@ -34,7 +33,7 @@ func TestPluginRouterSeesRequestedSpeedTierSlug(t *testing.T) {
 	if host.lastReq == nil || host.lastReq.RequestedModel != "my-custom-model:fast" {
 		t.Fatalf("router request = %+v, want the client slug", host.lastReq)
 	}
-	if calls := f.snapshot(); len(calls) != 1 || calls[0].model != "deepseek-v4.1-flash:fast" {
+	if calls := f.snapshot(); len(calls) != 1 || calls[0].model != "vendor-model:fast" {
 		t.Fatalf("calls = %+v", calls)
 	}
 }
@@ -59,9 +58,12 @@ type capturedUpstream struct {
 	body []byte
 }
 
-// Slug and body forms travel the real handler and OpenAI-compatible executor
-// to the same Inco ":fast" endpoint, with no tier fields on the wire.
-func TestSpeedTierReachesIncoFastEndpointEndToEnd(t *testing.T) {
+// Both client spellings must select the pinned endpoint even though OpenRouter
+// serves standard and Ultrafast requests under the same model ID.
+func TestDeepSeekUltrafastViaOpenRouter(t *testing.T) {
+	const alias = "deepseek-v4.1-flash"
+	const upstream = "deepseek/deepseek-v4.1-flash-1214"
+	const provider = "openai-compatible-openrouter"
 	var captured capturedUpstream
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -69,47 +71,78 @@ func TestSpeedTierReachesIncoFastEndpointEndToEnd(t *testing.T) {
 		captured.path, captured.body = r.URL.Path, body
 		captured.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","model":"` + gjson.GetBytes(body, "model").String() + `","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","model":"` + upstream + `","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
 	}))
 	defer server.Close()
 
-	manager := coreauth.NewManager(nil, nil, nil)
-	for _, name := range []string{"inco", "mistral"} {
-		providerKey := "openai-compatible-" + name
-		manager.RegisterExecutor(executor.NewOpenAICompatExecutor(providerKey, &internalconfig.Config{}))
-		auth := &coreauth.Auth{ID: "e2e-" + name, Provider: providerKey, Status: coreauth.StatusActive, Attributes: map[string]string{
-			"base_url": server.URL + "/" + name + "/v1", "api_key": "test", "compat_name": name, "provider_key": providerKey,
-		}}
-		if _, err := manager.Register(context.Background(), auth); err != nil {
-			t.Fatalf("register %s: %v", name, err)
-		}
-		model := map[string]string{"inco": "deepseek-v4.1-flash:fast", "mistral": "deepseek-v4-1-flash-1017"}[name]
-		registry.GetGlobalRegistry().RegisterClient(auth.ID, providerKey, []*registry.ModelInfo{{ID: model}})
-		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	cfg := &internalconfig.Config{OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+		Name: "openrouter", BaseURL: server.URL + "/api/v1", Models: []internalconfig.OpenAICompatibilityModel{{Name: upstream, Alias: alias}},
+	}}}
+	cfg.ModelRoutes = []sdkconfig.ModelRoute{
+		{Alias: alias, Targets: []sdkconfig.ModelRouteTarget{{Provider: "openrouter", Model: alias}}},
+		{Alias: alias + ":ultrafast", Targets: []sdkconfig.ModelRouteTarget{{
+			Provider: "openrouter", Model: alias,
+			Params: map[string]any{
+				"service_tier": "ultrafast",
+				"provider": map[string]any{
+					"only":            []string{"fireworks/ultrafast"},
+					"order":           []string{"fireworks/ultrafast"},
+					"allow_fallbacks": false,
+				},
+			},
+		}}},
 	}
-	handler := NewBaseAPIHandlers(&sdkconfig.SDKConfig{ModelRoutes: []sdkconfig.ModelRoute{
-		{Alias: "deepseek-v4.1-flash-1017", Targets: []sdkconfig.ModelRouteTarget{{Provider: "mistral", Model: "deepseek-v4-1-flash-1017"}}},
-		{Alias: "deepseek-v4.1-flash-1017:fast", Targets: []sdkconfig.ModelRouteTarget{{Provider: "inco", Model: "deepseek-v4.1-flash:fast"}}},
-	}}, manager)
+	manager := coreauth.NewManager(nil, &coreauth.PolicySelector{}, nil)
+	manager.SetConfig(cfg)
+	manager.RegisterExecutor(executor.NewOpenAICompatExecutor(provider, cfg))
+	auth := &coreauth.Auth{ID: "e2e-openrouter", Provider: provider, Status: coreauth.StatusActive, Attributes: map[string]string{
+		"base_url": server.URL + "/api/v1", "api_key": "test", "compat_name": "openrouter", "provider_key": provider,
+	}}
+	if _, err := manager.Register(t.Context(), auth); err != nil {
+		t.Fatal(err)
+	}
+	registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: alias}})
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	handler := NewBaseAPIHandlers(&cfg.SDKConfig, manager)
 
-	for _, tc := range []struct{ name, model, body string }{
-		{name: "slug", model: "deepseek-v4.1-flash-1017:fast", body: `{"model":"deepseek-v4.1-flash-1017:fast","messages":[{"role":"user","content":"hi"}]}`},
-		{name: "body", model: "deepseek-v4.1-flash-1017", body: `{"model":"deepseek-v4.1-flash-1017","service_tier":"fast","speed":"fast","messages":[{"role":"user","content":"hi"}]}`},
+	ctx := t.Context()
+	if _, _, errMsg := handler.ExecuteWithAuthManager(ctx, "openai", alias+":fast", []byte(`{"model":"`+alias+`:fast"}`), ""); errMsg == nil || errMsg.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("retired Fast route should be unavailable, got %+v", errMsg)
+	}
+	captured.mu.Lock()
+	called := captured.path != ""
+	captured.mu.Unlock()
+	if called {
+		t.Fatal("unsupported request reached OpenRouter")
+	}
+
+	for _, tc := range []struct{ name, model, fields string }{
+		{"slug", alias + ":ultrafast", `"service_tier":"default",`},
+		{"body", alias, `"service_tier":"ultrafast","speed":"fast","provider":{"only":["wafer"]},`},
+		{"standard", alias, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body, _, errMsg := handler.ExecuteWithAuthManager(context.Background(), "openai", tc.model, []byte(tc.body), "")
+			ctx := t.Context()
+			request := []byte(`{"model":"` + tc.model + `",` + tc.fields + `"messages":[{"role":"user","content":"hi"}]}`)
+			body, _, errMsg := handler.ExecuteWithAuthManager(ctx, "openai", tc.model, request, "")
 			if errMsg != nil {
 				t.Fatalf("unexpected error: %v", errMsg.Error)
 			}
 			captured.mu.Lock()
 			defer captured.mu.Unlock()
-			if captured.path != "/inco/v1/chat/completions" || gjson.GetBytes(captured.body, "model").String() != "deepseek-v4.1-flash:fast" {
+			got := gjson.ParseBytes(captured.body)
+			if captured.path != "/api/v1/chat/completions" || got.Get("model").String() != upstream || got.Get("speed").Exists() {
 				t.Fatalf("upstream = %s %s", captured.path, captured.body)
 			}
-			if strings.Contains(string(captured.body), "service_tier") || strings.Contains(string(captured.body), "speed") {
-				t.Fatalf("tier fields reached Inco: %s", captured.body)
+			if tc.name == "standard" {
+				if got.Get("service_tier").Exists() || got.Get("provider").Exists() {
+					t.Fatalf("standard request inherited tier parameters: %s", captured.body)
+				}
+			} else if got.Get("service_tier").String() != "ultrafast" || got.Get("provider.only").Raw != `["fireworks/ultrafast"]` ||
+				got.Get("provider.order").Raw != `["fireworks/ultrafast"]` || got.Get("provider.allow_fallbacks").Type != gjson.False {
+				t.Fatalf("wrong Fireworks routing: %s", captured.body)
 			}
-			if got := gjson.GetBytes(body, "model").String(); got != "deepseek-v4.1-flash-1017" {
+			if got := gjson.GetBytes(body, "model").String(); got != alias {
 				t.Fatalf("response model = %q, want base alias", got)
 			}
 		})
@@ -152,8 +185,8 @@ func TestModelRouteBodyKeepsCodexFlex(t *testing.T) {
 	if got := string(modelRouteBody(body, "codex")); got != `{"model":"X","service_tier":"flex"}` {
 		t.Fatalf("codex body = %s", got)
 	}
-	if got := string(modelRouteBody(body, "openai-compatible-inco")); got != `{"model":"X"}` {
-		t.Fatalf("inco body = %s", got)
+	if got := string(modelRouteBody(body, "openai-compatible-openrouter")); got != `{"model":"X"}` {
+		t.Fatalf("openrouter body = %s", got)
 	}
 	if got := string(modelRouteBody([]byte(`{"model":"X","service_tier":"priority"}`), "codex")); got != `{"model":"X"}` {
 		t.Fatalf("codex tier body = %s", got)

@@ -13,13 +13,19 @@ import (
 // routingRequest is independent of the provider payload. The original bytes
 // stay with the translator, even when different attempts take different tiers.
 type routingRequest struct {
-	model string
-	floor string
+	model     string
+	floor     string
+	routeTier string
 }
 
 func requestFor(model string, opts exec.Options) routingRequest {
 	tier, _ := opts.Metadata[exec.SpeedTierMetadataKey].(string)
-	return routingRequest{model: model, floor: tier}
+	if tier == "" {
+		return routingRequest{model: model}
+	}
+	params, _ := opts.Metadata[exec.ModelRouteParamsMetadataKey].(map[string]any)
+	routeTier, _ := params["service_tier"].(string)
+	return routingRequest{model: model, floor: tier, routeTier: servicetier.FromServiceTier(routeTier)}
 }
 
 func allowedModels(a *Auth, opts exec.Options, models []string) []string {
@@ -32,6 +38,11 @@ func allowedModels(a *Auth, opts exec.Options, models []string) []string {
 func (r routingRequest) supports(a *Auth) bool {
 	if r.floor == "" {
 		return true
+	}
+	// Only the configured target params reach the compatibility executor.
+	// A client's tier field alone cannot establish upstream support.
+	if r.routeTier != "" && isConfiguredOpenAICompatAuth(a) {
+		return r.routeTier == r.floor || r.routeTier == servicetier.Ultrafast
 	}
 	model := canonicalModelKey(r.model)
 	if _, tier := servicetier.SplitModel(model); tier != "" {
@@ -54,7 +65,8 @@ func (m *Manager) supportsRequest(a *Auth, r routingRequest) bool {
 	r.model = m.selectionModelForAuth(a, r.model)
 	if pool := m.resolveOpenAICompatUpstreamModelPool(a, r.model); len(pool) > 0 {
 		for _, model := range pool {
-			if (routingRequest{model, r.floor}).supports(a) {
+			r.model = model
+			if r.supports(a) {
 				return true
 			}
 		}
