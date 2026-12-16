@@ -2,7 +2,7 @@
 
 The server no longer switches algorithms based on `routing.strategy`. Existing values still parse. Nonpositive credential weights disable selection. Positive weights no longer promise a traffic ratio. Explicit credential priority still groups eligible accounts within a funding class. The SDK still exposes selectors for applications that supply their own policy.
 
-## Before upgrading
+## Paid requests and failover
 
 Classify API keys in `routing.resources`. Use the credential ID or the provider key, for example `openai-compatible-local`. An ID overrides the provider setting. The server treats unclassified API keys as purchased and ordinary OAuth accounts as subscriptions. OpenRouter always counts as purchased, including a compatibility provider with an `openrouter.ai` base URL.
 
@@ -13,18 +13,14 @@ routing:
   resources:
     openai-compatible-local: subscription
     my-included-credit-key: bundled
-  bridges:
-    - id: finish-build-17
-      session: "codex:build-17"
-      attempts: 3
-      expires: "2026-01-01T12:00:00Z"
+    openai-compatible-openrouter: purchased
 ```
 
-The example grant has expired. To authorize a manual prompt or a short continuation, choose a fresh ID, set a deadline and supply the explicit session identity. `Session-Id: build-17` maps to `codex:build-17`. Only grant access on a trusted client boundary. Session IDs identify requests, not people. The proxy cannot tell how close a task is to completion or whether a person typed a message.
+Request a paid-only model or tier directly. For example, `deepseek-v4.1-flash:ultrafast` selects Fireworks through OpenRouter. The server checks which credentials support the requested model and tier before it considers cooldowns or quota. If any included credential qualifies, the proxy tries subscriptions and then bundled credit. It returns an error when they run out. It never adds a purchased fallback to that request.
 
-The proxy tries subscription capacity before bundled credit and purchased credit last. Model routes retain their configured order within each class. Without a grant, a paid-only request fails with `402`. A grant allows 1–100 executor attempts, **not a dollar amount**. Use a provider spending limit to cap the bill. A failed attempt still counts. Paid duplex streams cannot open multiple turns on a single grant slot. Forks and sessions with parent references cannot inherit a grant.
+For two minutes after an included request fails, the proxy returns HTTP 402 if a client resends the same turn to a paid endpoint. A new turn can use paid capacity immediately. The proxy matches the caller, session (including `X-Opencode-Session` and `Session-Id`), and a fingerprint of the last turn. Without a session ID it uses the caller and turn fingerprint. A manual replay of the same turn can match too. A client that changes the session or rewrites the prompt can evade this check.
 
-The proxy claims each slot by creating a directory under `<auth-dir>/.bridges/`. Keep the same absolute auth directory across restarts. Replicas need a shared filesystem with atomic directory creation or they will have separate allowances. Do not clear the directory while a grant is active. Remove expired grants from the config.
+Each proxy process keeps up to 4,096 fingerprints in memory. Restarting clears them. The retry check does not limit what direct paid requests can spend.
 
 ## How the server picks an account
 

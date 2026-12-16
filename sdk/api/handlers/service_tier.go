@@ -103,8 +103,8 @@ func bodyServiceTierLabel(rawJSON []byte) string {
 
 // slugNamesSpeedTier reports whether "<base>:<tier>" names a tier of base.
 // The full id wins when it is itself a model: an unpaired route alias, or a
-// provider's own model id with the suffix, such as Inco's "<model>:fast"
-// endpoints. A paired "<base>:<tier>" route is a tier of its base route.
+// provider's own model id with the suffix. A paired "<base>:<tier>" route
+// is a tier of its base route.
 func (h *BaseAPIHandler) slugNamesSpeedTier(model, base string) bool {
 	name := strings.TrimSpace(thinking.ParseSuffix(model).ModelName)
 	if h != nil && h.Cfg != nil {

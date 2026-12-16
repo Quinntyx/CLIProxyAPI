@@ -134,6 +134,7 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 		emit := func(chunk cliproxyexecutor.StreamChunk) bool {
 			chunk.Err = normalizeRequestSizeError(chunk.Err)
 			if chunk.Err != nil && !failed {
+				m.rememberFailure(opts, chunk.Err)
 				failed = true
 				entry := logEntryWithRequestID(ctx)
 				warnLogUpstreamFailure(ctx, entry, provider, resultModel, auth, time.Since(streamStart), chunk.Err)

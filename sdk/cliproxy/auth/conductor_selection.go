@@ -2153,6 +2153,12 @@ func (m *Manager) pickNextMixedLegacy(ctx context.Context, providers []string, m
 		if modelKey != "" && !m.authSupportsRouteModel(registryRef, candidate, model) {
 			continue
 		}
+		if pass, _ := opts.Metadata[fundingKey].(FundingPass); pass != 0 {
+			_, managed := selector.(*PolicySelector)
+			if !pass.allows(funding(m.runtimeConfigSnapshot(), candidate, managed)) {
+				continue
+			}
+		}
 		if m.supportsRequest(candidate, requestFor(model, opts)) {
 			candidates = append(candidates, candidate)
 		}
@@ -2249,6 +2255,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 		return nil, nil, "", &Error{Code: "auth_not_found", Message: "no auth available"}
 	}
 	eligibility := authSelectionEligibilityForRequest(ctx, opts)
+	pass, _ := opts.Metadata[fundingKey].(FundingPass)
 	if strings.TrimSpace(model) != "" {
 		providerSet := make(map[string]struct{}, len(eligibleProviders))
 		for _, providerKey := range eligibleProviders {
@@ -2268,7 +2275,7 @@ func (m *Manager) pickNextMixed(ctx context.Context, providers []string, model s
 			if _, used := tried[candidate.ID]; used {
 				continue
 			}
-			if m.routeAwareSelectionRequired(candidate, model) {
+			if m.routeAwareSelectionRequired(candidate, model) || (pass != 0 && !pass.allows(funding(m.runtimeConfigSnapshot(), candidate, false))) {
 				m.mu.RUnlock()
 				return m.pickNextMixedLegacy(ctx, providers, model, opts, tried)
 			}

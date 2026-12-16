@@ -112,8 +112,8 @@ model-routes:
         model: z-ai/glm-5.3-flash
   - alias: my-custom-model:fast
     targets:
-      - provider: inco
-        model: deepseek-v4.1-flash:fast
+      - provider: vendor
+        model: vendor-model:fast
 api-keys:
   openai-compatibility:
     - name: mistral
@@ -125,9 +125,9 @@ api-keys:
     - name: openrouter
       base-url: %[3]s/api/v1
       keys: [{api-key: or-good-key}, {api-key: or-bad-key}, {api-key: or-limited-key}]
-    - name: inco
-      base-url: https://api.inco.ai/v1
-      keys: [{api-key: inco-test-key}]
+    - name: vendor
+      base-url: https://vendor.example/v1
+      keys: [{api-key: vendor-test-key}]
     - name: featherless
       base-url: https://api.featherless.ai/v1
       keys: [{api-key: featherless-test-key}]
@@ -160,7 +160,7 @@ api-keys:
 		compatAuth("or-1", "openrouter", openRouterServer.URL+"/api/v1", "or-good-key"),
 		compatAuth("or-2", "openrouter", openRouterServer.URL+"/api/v1", "or-bad-key"),
 		compatAuth("or-3", "openrouter", openRouterServer.URL+"/api/v1", "or-limited-key"),
-		compatAuth("inco-1", "inco", "https://api.inco.ai/v1", "inco-test-key"),
+		compatAuth("vendor-1", "vendor", "https://vendor.example/v1", "vendor-test-key"),
 		codex,
 		{ID: "gemini-oauth", Provider: "gemini-cli", Status: coreauth.StatusActive},
 	}
@@ -171,14 +171,14 @@ api-keys:
 	}
 	reg := registry.GetGlobalRegistry()
 	reg.RegisterClient("go-1", "openai-compatible-opencode-go", []*registry.ModelInfo{{ID: "mimo-v2.6-pro", Object: "model", OwnedBy: "opencode-go"}})
-	reg.RegisterClient("inco-1", "openai-compatible-inco", []*registry.ModelInfo{{ID: "deepseek-v4.1-flash:fast", Object: "model", OwnedBy: "inco"}})
+	reg.RegisterClient("vendor-1", "openai-compatible-vendor", []*registry.ModelInfo{{ID: "vendor-model:fast", Object: "model", OwnedBy: "vendor"}})
 	reg.SetModelRoutes([]registry.ModelRoute{
 		{Alias: "my-custom-model", Targets: []registry.ModelRouteTarget{{Provider: "opencode-go", Model: "mimo-v2.6-pro"}, {Provider: "openrouter", Model: "z-ai/glm-5.3-flash"}}},
-		{Alias: "my-custom-model:fast", Targets: []registry.ModelRouteTarget{{Provider: "inco", Model: "deepseek-v4.1-flash:fast"}}},
+		{Alias: "my-custom-model:fast", Targets: []registry.ModelRouteTarget{{Provider: "vendor", Model: "vendor-model:fast"}}},
 	})
 	t.Cleanup(func() {
 		reg.UnregisterClient("go-1")
-		reg.UnregisterClient("inco-1")
+		reg.UnregisterClient("vendor-1")
 		reg.SetModelRoutes(nil)
 	})
 
@@ -204,7 +204,7 @@ func (f *providersFixture) get(t *testing.T, path string, authorized bool) (int,
 
 func assertNoSecrets(t *testing.T, body []byte) {
 	t.Helper()
-	for _, secret := range []string{"mistral-test-key", "go-test-key", "or-good-key", "or-bad-key", "or-limited-key", "inco-test-key", "featherless-test-key", "sk-or-v1"} {
+	for _, secret := range []string{"mistral-test-key", "go-test-key", "or-good-key", "or-bad-key", "or-limited-key", "vendor-test-key", "featherless-test-key", "sk-or-v1"} {
 		if strings.Contains(string(body), secret) {
 			t.Fatalf("response leaks %q: %s", secret, body)
 		}
@@ -249,7 +249,7 @@ func TestManagementV8ProvidersContract(t *testing.T) {
 		}
 		byID[provider.ID] = i
 	}
-	want := map[string]bool{"mistral": true, "opencode-go": true, "openrouter": true, "codex": true, "inco": false, "featherless": false, "gemini-cli": false}
+	want := map[string]bool{"mistral": true, "opencode-go": true, "openrouter": true, "codex": true, "vendor": false, "featherless": false, "gemini-cli": false}
 	for id, supported := range want {
 		i, ok := byID[id]
 		if !ok {
@@ -263,8 +263,8 @@ func TestManagementV8ProvidersContract(t *testing.T) {
 	if goModels != "mimo-v2.6-pro,my-custom-model" {
 		t.Fatalf("opencode-go model_ids = %q", goModels)
 	}
-	if got := strings.Join(resp.Providers[byID["inco"]].ModelIDs, ","); got != "deepseek-v4.1-flash:fast,my-custom-model:fast" {
-		t.Fatalf("inco model_ids = %q", got)
+	if got := strings.Join(resp.Providers[byID["vendor"]].ModelIDs, ","); got != "my-custom-model:fast,vendor-model:fast" {
+		t.Fatalf("vendor model_ids = %q", got)
 	}
 	if got := strings.Join(resp.Providers[byID["openrouter"]].ModelIDs, ","); got != "my-custom-model" {
 		t.Fatalf("openrouter model_ids = %q", got)
@@ -498,9 +498,9 @@ func TestManagementV8OpenRouterCreditsAreBalanceNotQuota(t *testing.T) {
 
 func TestManagementV8UnsupportedAndNativeUsage(t *testing.T) {
 	f := newProvidersFixture(t)
-	inco := f.usage(t, "inco")
-	if len(inco.Accounts) != 1 || inco.Accounts[0].Status != "unsupported" || len(inco.Accounts[0].Windows) != 0 {
-		t.Fatalf("inco = %+v", inco)
+	vendor := f.usage(t, "vendor")
+	if len(vendor.Accounts) != 1 || vendor.Accounts[0].Status != "unsupported" || len(vendor.Accounts[0].Windows) != 0 {
+		t.Fatalf("vendor = %+v", vendor)
 	}
 	featherless := f.usage(t, "featherless")
 	if featherless.Accounts[0].Status != "unsupported" {
@@ -555,8 +555,8 @@ func TestManagementV8ModelsListsRouteAliases(t *testing.T) {
 	if _, ok := models["mimo-v2.6-pro"]["service_tiers"]; ok {
 		t.Fatalf("model without tiers carries service_tiers: %v", models["mimo-v2.6-pro"])
 	}
-	// Inco's own ":fast" model id is an ordinary provider model.
-	if models["deepseek-v4.1-flash:fast"] == nil {
+	// The provider's own ":fast" model id is an ordinary provider model.
+	if models["vendor-model:fast"] == nil {
 		t.Fatalf("provider model with a :fast id hidden: %s", body)
 	}
 }

@@ -113,7 +113,7 @@ func newRouteFixture(t *testing.T, alpha, beta *routeTestExecutor, routes []sdkc
 		}
 	}
 	registry.GetGlobalRegistry().RegisterClient(alphaAuth.ID, alpha.id, []*registry.ModelInfo{{ID: "mimo-v2.6-pro"}})
-	registry.GetGlobalRegistry().RegisterClient(betaAuth.ID, beta.id, []*registry.ModelInfo{{ID: "glm-5.3-flash"}, {ID: "deepseek-v4.1-flash:fast"}})
+	registry.GetGlobalRegistry().RegisterClient(betaAuth.ID, beta.id, []*registry.ModelInfo{{ID: "glm-5.3-flash"}, {ID: "vendor-model:fast"}})
 	t.Cleanup(func() {
 		registry.GetGlobalRegistry().UnregisterClient(alphaAuth.ID)
 		registry.GetGlobalRegistry().UnregisterClient(betaAuth.ID)
@@ -128,7 +128,7 @@ var testRoutes = []sdkconfig.ModelRoute{
 		{Provider: "beta", Model: "glm-5.3-flash", Params: map[string]any{"provider": map[string]any{"only": []any{"wafer"}, "allow_fallbacks": false}}},
 	}},
 	{Alias: "my-custom-model:fast", Targets: []sdkconfig.ModelRouteTarget{
-		{Provider: "beta", Model: "deepseek-v4.1-flash:fast"},
+		{Provider: "beta", Model: "vendor-model:fast"},
 	}},
 }
 
@@ -219,15 +219,14 @@ func TestModelRouteFastSlugAndBodyReachSameTierTarget(t *testing.T) {
 				t.Fatalf("response model = %q, want base alias", got)
 			}
 			calls := f.snapshot()
-			if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
+			if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "vendor-model:fast" {
 				t.Fatalf("calls = %+v", calls)
 			}
 			call := calls[0]
 			if call.requestedModel != "my-custom-model" || call.serviceTier != tc.usage {
 				t.Fatalf("usage metadata = (%v, %v), want (my-custom-model, %s)", call.requestedModel, call.serviceTier, tc.usage)
 			}
-			// The tier stays owed; the OpenAI-compatible Inco target expresses
-			// nothing more, while a native Codex or Claude target would.
+			// The executor still receives the requested tier in metadata.
 			if call.speedTier != "fast" {
 				t.Fatalf("tier route target owes speed tier %v, want fast", call.speedTier)
 			}
@@ -256,7 +255,7 @@ func TestModelRouteFastStreamReachesTierTarget(t *testing.T) {
 		}
 	}
 	calls := f.snapshot()
-	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "deepseek-v4.1-flash:fast" {
+	if len(calls) != 1 || calls[0].provider != "beta" || calls[0].model != "vendor-model:fast" {
 		t.Fatalf("calls = %+v", calls)
 	}
 	if len(chunks) != 1 || !strings.Contains(chunks[0], `"model":"my-custom-model"`) {
@@ -284,7 +283,7 @@ func TestModelRouteRejectsUnsupportedFloor(t *testing.T) {
 
 // Outside model routes, a ":fast" slug becomes the base model plus an owed
 // tier for the executor to express, whichever providers serve the model. A
-// provider's own ":fast" model id (Inco's endpoints) stays an ordinary model.
+// provider's own ":fast" model id stays an ordinary model.
 func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 	alpha := &routeTestExecutor{execute: okBody}
 	beta := &routeTestExecutor{execute: okBody}
@@ -311,12 +310,12 @@ func TestFastSlugOnNativeAndProviderModels(t *testing.T) {
 		t.Fatalf("native slug call = %+v", calls)
 	}
 
-	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "deepseek-v4.1-flash:fast", []byte(`{"model":"deepseek-v4.1-flash:fast"}`), ""); errMsg != nil {
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(context.Background(), "openai", "vendor-model:fast", []byte(`{"model":"vendor-model:fast"}`), ""); errMsg != nil {
 		t.Fatalf("unexpected error: %v", errMsg.Error)
 	}
 	calls = f.snapshot()
 	last := calls[len(calls)-1]
-	if last.model != "deepseek-v4.1-flash:fast" || last.speedTier != nil || last.serviceTier != "auto" {
+	if last.model != "vendor-model:fast" || last.speedTier != nil || last.serviceTier != "auto" {
 		t.Fatalf("provider :fast id call = %+v", last)
 	}
 
@@ -463,5 +462,84 @@ func TestModelRouteDoesNotInterceptUnroutedModels(t *testing.T) {
 	calls := f.snapshot()
 	if len(calls) != 1 || calls[0].requestedModel != "glm-5.3-flash" || calls[0].params != nil {
 		t.Fatalf("calls = %+v", calls)
+	}
+}
+
+func TestModelRouteBlocksPaidFailoverAndHarnessRetry(t *testing.T) {
+	const alias = "deepseek-v4.1-flash"
+	routes := []sdkconfig.ModelRoute{
+		{Alias: alias, Targets: []sdkconfig.ModelRouteTarget{
+			{Provider: "beta", Model: "glm-5.3-flash"},
+			{Provider: "alpha", Model: "mimo-v2.6-pro"},
+		}},
+		{Alias: alias + ":ultrafast", Targets: []sdkconfig.ModelRouteTarget{
+			{Provider: "alpha", Model: "mimo-v2.6-pro", Params: map[string]any{"service_tier": "ultrafast"}},
+		}},
+	}
+	paid := &routeTestExecutor{execute: okBody, stream: func(req coreexecutor.Request) []coreexecutor.StreamChunk {
+		return []coreexecutor.StreamChunk{{Payload: []byte(`data: {"model":"mimo-v2.6-pro"}`)}}
+	}}
+	quota := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
+		return coreexecutor.Response{}, upstreamStatusError(http.StatusTooManyRequests, "quota exhausted")
+	}}
+	f := newRouteFixture(t, paid, quota, routes)
+	f.handler.AuthManager.SetSelector(&coreauth.PolicySelector{})
+	ctx := contextWithHeaders(http.Header{"X-Opencode-Session": {"conversation"}})
+	body := []byte(`{"model":"deepseek-v4.1-flash","messages":[{"role":"user","content":"repeat"}]}`)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(ctx, "openai", alias, body, ""); errMsg == nil || errMsg.StatusCode != 429 {
+		t.Fatalf("expected original quota error, got %+v", errMsg)
+	}
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(ctx, "openai", alias, body, ""); errMsg == nil {
+		t.Fatal("cooldown allowed paid fallback")
+	}
+	retry := []byte(`{"model":"deepseek-v4.1-flash","service_tier":"ultrafast","messages":[{"role":"user","content":"repeat"}],"stream":true}`)
+	_, _, errs := f.handler.ExecuteStreamWithAuthManager(ctx, "openai", alias, retry, "")
+	if errMsg := <-errs; errMsg == nil || errMsg.StatusCode != http.StatusPaymentRequired {
+		t.Fatalf("expected a blocked harness retry, got %+v", errMsg)
+	}
+	for _, call := range f.snapshot() {
+		if call.provider != quota.id {
+			t.Fatalf("paid fallback reached %s", call.provider)
+		}
+	}
+	next := []byte(`{"model":"deepseek-v4.1-flash:ultrafast","messages":[{"role":"user","content":"new turn"}]}`)
+	if _, _, errMsg := f.handler.ExecuteWithAuthManager(ctx, "openai", alias+":ultrafast", next, ""); errMsg != nil {
+		t.Fatalf("direct paid request failed: %v", errMsg.Error)
+	}
+	calls := f.snapshot()
+	if calls[len(calls)-1].provider != paid.id {
+		t.Fatalf("unexpected calls: %+v", calls)
+	}
+}
+
+func TestModelRouteMissingSubscriptionDoesNotEnablePaidFallback(t *testing.T) {
+	const alias = "shared"
+	routes := []sdkconfig.ModelRoute{{Alias: alias, Targets: []sdkconfig.ModelRouteTarget{
+		{Provider: "offline", Model: alias},
+		{Provider: "alpha", Model: "mimo-v2.6-pro"},
+	}}}
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{}, routes)
+	f.handler.AuthManager.SetSelector(&coreauth.PolicySelector{})
+	cfg := &sdkconfig.Config{}
+	cfg.Routing.Resources = map[string]string{"openai-compatible-offline": "subscription"}
+	f.handler.AuthManager.SetConfig(cfg)
+	_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", alias, []byte(`{"model":"shared","messages":[{"role":"user","content":"hello"}]}`), "")
+	if errMsg == nil || len(f.snapshot()) != 0 {
+		t.Fatalf("missing subscription enabled a charge: %+v, %v", f.snapshot(), errMsg)
+	}
+}
+
+func TestModelRoutePaidToPaidFailover(t *testing.T) {
+	first := &routeTestExecutor{execute: func(coreexecutor.Request) (coreexecutor.Response, error) {
+		return coreexecutor.Response{}, upstreamStatusError(http.StatusServiceUnavailable, "unavailable")
+	}}
+	f := newRouteFixture(t, first, &routeTestExecutor{execute: okBody}, testRoutes)
+	f.handler.AuthManager.SetSelector(&coreauth.PolicySelector{})
+	cfg := &sdkconfig.Config{}
+	cfg.Routing.Resources = map[string]string{"beta": "purchased"}
+	f.handler.AuthManager.SetConfig(cfg)
+	_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", "my-custom-model", []byte(`{"model":"my-custom-model","messages":[]}`), "")
+	if calls := f.snapshot(); errMsg != nil || len(calls) != 2 || calls[1].provider != "beta" {
+		t.Fatalf("paid failover failed: %+v, %v", calls, errMsg)
 	}
 }

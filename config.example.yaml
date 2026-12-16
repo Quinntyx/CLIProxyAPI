@@ -138,16 +138,11 @@ access:
 # Routing strategy for selecting credentials when multiple match.
 routing:
   # The service uses one routing policy. See docs/reset-pressure-routing.md.
-  # Unclassified API keys require paid authorization. A credential ID wins over a provider name.
+  # Unclassified API keys count as purchased. A credential ID wins over a provider name.
   # resources:
   #   my-included-credit-key: bundled
-  #   local-provider: subscription
+  #   openai-compatible-opencode-go: subscription
   #   metered-provider: purchased
-  # bridges:
-  #   - id: finish-build-17
-  #     session: "codex:build-17"
-  #     attempts: 3
-  #     expires: "2026-01-01T12:00:00Z" # replace with an explicit future deadline
   # Enable universal session-sticky routing for all clients.
   # Explicit Claude Code, Codex, OpenCode, and pi session headers are preferred,
   # followed by prompt_cache_key, Responses conversation IDs, legacy body IDs,
@@ -851,30 +846,26 @@ upstream:
 #           alias: "claude-opus-4.66"
 #         - name: "kimi-k2.5"
 #           alias: "claude-opus-4.66"
-#         - name: "deepseek/deepseek-v4.1-flash-1017" # listed so model-routes can target it
+#         - name: "deepseek/deepseek-v4.1-flash-1214"
+#           alias: "deepseek-v4.1-flash"
 #
 #     # Subscription providers with normalized usage at GET /v8/management/providers/<name>/usage.
 #     # Usage adapters are selected by base-url host (or these provider names) and only call
 #     # the provider's own base URL with its own key. Other compatible providers (for example
-#     # Inco, Bitdeer or Featherless) route normally and report usage as unsupported.
+#     # Bitdeer or Featherless) route normally and report usage as unsupported.
 #     - name: "mistral" # usage: separate Vibe and API budgets from /billing/budget
 #       base-url: "https://api.mistral.ai/v1"
 #       keys:
 #         - api-key: "replace-with-mistral-key"
 #       models:
-#         - name: "deepseek-v4-1-flash-1017"
+#         - name: "deepseek-v4-1-flash-1214"
+#           alias: "deepseek-v4.1-flash"
 #     - name: "opencode-go" # usage: rolling, weekly and monthly windows from /usage
 #       base-url: "https://opencode.ai/zen/go/v1"
 #       keys:
 #         - api-key: "replace-with-opencode-go-key"
 #       models:
 #         - name: "deepseek-v4.1-flash"
-#     - name: "inco"
-#       base-url: "https://api.inco.ai/v1"
-#       keys:
-#         - api-key: "replace-with-inco-key"
-#       models:
-#         - name: "deepseek-v4.1-flash:fast"
 #
 # # Exposed model aliases backed by ordered provider/model targets. Targets are tried in
 # # order until one starts responding: credential, quota, availability and upstream errors
@@ -885,27 +876,34 @@ upstream:
 # # openai-compatibility name or a built-in provider key (for example claude or codex);
 # # "model" is a model id that provider serves. "params" sets payload JSON paths for that
 # # target on OpenAI-compatible providers; requests.payload rules still apply afterwards.
-# # A route "name:fast" (or "name:ultrafast") next to a route "name" is that model's Fast tier:
-# # catalogs list only "name" with service_tiers, and requests reach the tier route through
-# # "model": "name:fast" or a body service_tier of fast/priority (Anthropic speed "fast").
+# # Pair "name:ultrafast" with "name" to advertise Ultrafast on the base model.
+# # Clients can request "name:ultrafast" or set service_tier to "ultrafast".
+# # Mark included keys in routing.resources. A route with included capacity never
+# # fails over to purchased credit. A paid-only tier can be requested directly.
 # model-routes:
-#   - alias: "deepseek-v4.1-flash-1017"
+#   - alias: "deepseek-v4.1-flash"
 #     targets:
 #       - provider: "mistral"
-#         model: "deepseek-v4-1-flash-1017"
+#         model: "deepseek-v4.1-flash"
 #       - provider: "opencode-go"
 #         model: "deepseek-v4.1-flash"
 #       - provider: "openrouter"
-#         model: "deepseek/deepseek-v4.1-flash-1017"
+#         model: "deepseek-v4.1-flash"
 #         params: # pin OpenRouter hosts: Wafer first, restricted Relace fallback only
 #           provider:
 #             only: ["wafer", "relace"]
 #             order: ["wafer", "relace"]
 #             allow_fallbacks: false
-#   - alias: "deepseek-v4.1-flash-1017:fast"
+#   - alias: "deepseek-v4.1-flash:ultrafast"
 #     targets:
-#       - provider: "inco"
-#         model: "deepseek-v4.1-flash:fast"
+#       - provider: "openrouter"
+#         model: "deepseek-v4.1-flash"
+#         params:
+#           service_tier: "ultrafast"
+#           provider:
+#             only: ["fireworks/ultrafast"]
+#             order: ["fireworks/ultrafast"]
+#             allow_fallbacks: false
 
 # END API KEY EXAMPLES
 

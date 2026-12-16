@@ -75,25 +75,32 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 	}
 	// The base route serves a request without a tier, a tier without its own
 	// route, and a tier route whose targets all failed. Every target owes the
-	// tier; each executor expresses what its upstream can, and an endpoint that
-	// is fast by itself, such as Inco's "<model>:fast", needs nothing more.
+	// tier, so selection skips targets that cannot serve it.
 	targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
-	if classes := h.AuthManager.RouteFunding(); len(targets) > 1 && len(classes) > 0 {
-		var ordered []modelRouteTarget
-		for _, target := range targets {
-			passes := classes[target.Provider]
-			if len(passes) == 0 {
-				ordered = append(ordered, target)
-				continue
-			}
-			for _, pass := range passes {
-				target.funding = pass
-				ordered = append(ordered, target)
-			}
+	// Decide which targets may be used before attempting any of them. A
+	// standard-only subscription must not mask an explicitly requested paid tier.
+	var ordered []modelRouteTarget
+	included := false
+	for _, target := range targets {
+		meta := map[string]any{coreexecutor.SpeedTierMetadataKey: execOptions.speedTier.apply, coreexecutor.ModelRouteParamsMetadataKey: target.Params}
+		passes := h.AuthManager.ModelFunding([]string{target.Provider}, target.Model, coreexecutor.Options{Metadata: meta})
+		if len(passes) == 0 {
+			ordered = append(ordered, target)
+			continue
 		}
-		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int { return cmp.Compare(a.funding, b.funding) })
-		targets = ordered
+		for _, pass := range passes {
+			included = included || !pass.Paid()
+			target.funding = pass
+			ordered = append(ordered, target)
+		}
 	}
+	if included {
+		ordered = slices.DeleteFunc(ordered, func(t modelRouteTarget) bool { return t.funding.Paid() })
+	}
+	if _, managed := h.AuthManager.Selector().(*coreauth.PolicySelector); managed {
+		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int { return cmp.Compare(a.funding, b.funding) })
+	}
+	targets = ordered
 	return targets, len(targets) > 0
 }
 
@@ -139,8 +146,7 @@ func (t *modelRouteTarget) options(execOptions modelExecutionOptions) modelExecu
 }
 
 // modelRouteBody removes client tier fields before a routed execution, since
-// targets such as Inco or OpenRouter reject unknown service_tier and speed
-// values, and a tier still owed upstream travels in execution metadata. A
+// the executor gets the requested tier and target params through metadata. A
 // Codex target keeps a non-tier service_tier such as "flex", which it accepts.
 func modelRouteBody(rawJSON []byte, provider string) []byte {
 	if provider == "codex" {
@@ -184,6 +190,17 @@ func modelRouteFailoverAllowed(ctx context.Context, errMsg *interfaces.ErrorMess
 	return !clienterror.IsRequestFault(errMsg.StatusCode, errMsg.Error)
 }
 
+// A skipped fallback cannot explain why an eligible target failed. Keep
+// that failure for the client.
+func modelRouteError(previous, current *interfaces.ErrorMessage) *interfaces.ErrorMessage {
+	if previous != nil && !current.DirectResponse {
+		if err, ok := errors.AsType[*coreauth.Error](current.Error); ok && err.Code == "tier_unavailable" {
+			return previous
+		}
+	}
+	return current
+}
+
 func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelRouteTarget, run func(modelRouteTarget) ([]byte, http.Header, *interfaces.ErrorMessage)) ([]byte, http.Header, *interfaces.ErrorMessage) {
 	var lastErr *interfaces.ErrorMessage
 	for i := range targets {
@@ -192,7 +209,7 @@ func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelR
 		if errMsg == nil {
 			return rewriteModelRouteResponse(body, targets[i].Alias), headers, nil
 		}
-		lastErr = errMsg
+		lastErr = modelRouteError(lastErr, errMsg)
 		if !modelRouteFailoverAllowed(ctx, errMsg) {
 			break
 		}
@@ -201,7 +218,7 @@ func (h *BaseAPIHandler) executeModelRoute(ctx context.Context, targets []modelR
 }
 
 // logTierRouteFallback records that a speed tier's own route failed and the
-// request moves on to the base route, which may run at standard speed.
+// request moves on to eligible targets on the base route.
 func logTierRouteFallback(targets []modelRouteTarget, i int) {
 	if i > 0 && targets[i-1].TierRoute != "" && targets[i].TierRoute == "" {
 		log.Infof("model route %s: %s tier route failed, falling back to the base route", targets[i].Alias, targets[i-1].TierRoute)
@@ -220,7 +237,7 @@ func (h *BaseAPIHandler) streamModelRoute(ctx context.Context, targets []modelRo
 			return closedModelRouteStream(nil)
 		}
 		if errMsg != nil {
-			lastErr = errMsg
+			lastErr = modelRouteError(lastErr, errMsg)
 			if !modelRouteFailoverAllowed(ctx, errMsg) {
 				break
 			}
