@@ -96,12 +96,10 @@ func (b *BurnController) pollAll(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			defer func() { <-semaphore }()
-			q, err := pollCodexQuota(ctx, a)
-			if err != nil {
-				log.WithField("auth_id", a.ID).Debug("burn quota poll unavailable")
+			q, ok := b.pollAndObserve(ctx, a)
+			if !ok {
 				return
 			}
-			b.Observe(a, q, b.now())
 			for _, observer := range observers {
 				if observer != nil {
 					observer(ctx, a, q)
@@ -119,6 +117,16 @@ func (b *BurnController) pollAll(ctx context.Context) {
 	if err := b.save(); err != nil {
 		log.WithError(err).Warn("burn telemetry state save failed")
 	}
+}
+
+func (b *BurnController) pollAndObserve(ctx context.Context, a *Auth) (QuotaState, bool) {
+	q, err := b.pollQuota(ctx, a)
+	if err != nil {
+		log.WithField("auth_id", a.ID).Debug("burn quota poll unavailable")
+		return QuotaState{}, false
+	}
+	b.Observe(a, q, b.now())
+	return q, true
 }
 
 // pollCodexQuota uses the selected credential's current refreshed token and account ID.

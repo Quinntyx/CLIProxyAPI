@@ -9,7 +9,64 @@ import (
 
 	internallogging "github.com/router-for-me/CLIProxyAPI/v8/internal/logging"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	exec "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 )
+
+func TestResetQuotaRefreshesRoutingBeforeFirstRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		used       float64
+		pollErr    error
+		capPercent int
+		wantReady  bool
+	}{
+		{name: "refill", wantReady: true},
+		{name: "still exhausted", used: 100},
+		{name: "poll failed", pollErr: context.Canceled},
+		{name: "operator cap", used: 50, capPercent: 50},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Now()
+			b := NewBurnController()
+			b.cfg.Enabled = true
+			selector := newRoutingSelectorForTest(now)
+			selector.Controller = b
+			m := NewManager(nil, selector, nil)
+			oldReset := now.Add(48 * time.Hour)
+			a := &Auth{ID: "reset-seat", Provider: "codex", Status: StatusError, Unavailable: true, NextRetryAfter: oldReset}
+			if tc.capPercent > 0 {
+				a.Metadata = map[string]any{"weekly_cap_percent": tc.capPercent}
+			}
+			a.Quota = burnTestQuota(now.Add(-time.Minute), 0, 100, now.Add(time.Hour), oldReset)
+			b.Observe(a, a.Quota, now)
+			if _, err := m.Register(t.Context(), a); err != nil {
+				t.Fatal(err)
+			}
+			calls := 0
+			b.pollQuota = func(ctx context.Context, auth *Auth) (QuotaState, error) {
+				calls++
+				if auth.ID != a.ID {
+					t.Fatalf("polled %q instead of %q", auth.ID, a.ID)
+				}
+				return burnTestQuota(now, 0, tc.used, now.Add(5*time.Hour), now.Add(7*24*time.Hour)), tc.pollErr
+			}
+			updated, _, err := m.ResetQuota(t.Context(), a.ID)
+			if err != nil || updated == nil || updated.Unavailable {
+				t.Fatalf("reset failed: %v", err)
+			}
+			if tc.capPercent > 0 && b.CapPermits(updated, now) {
+				t.Fatal("reset bypassed operator cap")
+			}
+			picked, err := selector.Pick(t.Context(), "codex", "model", exec.Options{}, m.List())
+			if (picked != nil) != tc.wantReady || (err == nil) != tc.wantReady {
+				t.Fatalf("first retry ready = %v, want %v: %v", picked != nil, tc.wantReady, err)
+			}
+			if calls != 1 {
+				t.Fatalf("quota polls = %d, want 1", calls)
+			}
+		})
+	}
+}
 
 func TestReconcilePolledQuotaConfirmedRefillRestoresRouting(t *testing.T) {
 	now := time.Now()

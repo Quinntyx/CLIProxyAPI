@@ -32,6 +32,7 @@ type BurnController struct {
 	samples  []burnSample
 
 	list                        func() []*Auth
+	pollQuota                   func(context.Context, *Auth) (QuotaState, error)
 	quotaObservers              []func(context.Context, *Auth, QuotaState)
 	now                         func() time.Time
 	lastTokenTPS, lastOutputTPS float64
@@ -95,7 +96,7 @@ type BurnStatus struct {
 var DefaultBurnController = NewBurnController()
 
 func NewBurnController() *BurnController {
-	return &BurnController{accounts: map[string]*BurnAccount{}, aliases: map[string]string{}, now: time.Now}
+	return &BurnController{accounts: map[string]*BurnAccount{}, aliases: map[string]string{}, now: time.Now, pollQuota: pollCodexQuota}
 }
 func (b *BurnController) configure(cfg config.BurnDeadlineConfig) {
 	if strings.HasPrefix(cfg.StateFile, "~/") {
