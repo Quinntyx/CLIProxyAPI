@@ -39,7 +39,6 @@ func (r routingRequest) supports(a *Auth) bool {
 	if r.floor == "" {
 		return true
 	}
-	// Only the configured target params reach the compatibility executor.
 	// A client's tier field alone cannot establish upstream support.
 	if r.routeTier != "" && isConfiguredOpenAICompatAuth(a) {
 		return r.routeTier == r.floor || r.routeTier == servicetier.Ultrafast
@@ -53,6 +52,9 @@ func (r routingRequest) supports(a *Auth) bool {
 		return registry.GetGlobalRegistry().ClientSupportsCodexTier(a.ID, model, r.floor)
 	case "claude":
 		return r.floor == servicetier.Fast && registry.ClaudeSupportsFastMode(model)
+	case "openai-compatible-opencode-go":
+		// OpenCode Go selects Fast by upstream model ID.
+		return r.floor == servicetier.Fast && model == "deepseek-v4.1-flash-fast"
 	}
 	return false
 }

@@ -866,6 +866,8 @@ upstream:
 #         - api-key: "replace-with-opencode-go-key"
 #       models:
 #         - name: "deepseek-v4.1-flash"
+#         - name: "deepseek-v4.1-flash-fast"
+#           alias: "deepseek-v4.1-flash:fast"
 #
 # # Exposed model aliases backed by ordered provider/model targets. Targets are tried in
 # # order until one starts responding: credential, quota, availability and upstream errors
@@ -876,8 +878,8 @@ upstream:
 # # openai-compatibility name or a built-in provider key (for example claude or codex);
 # # "model" is a model id that provider serves. "params" sets payload JSON paths for that
 # # target on OpenAI-compatible providers; requests.payload rules still apply afterwards.
-# # Pair "name:ultrafast" with "name" to advertise Ultrafast on the base model.
-# # Clients can request "name:ultrafast" or set service_tier to "ultrafast".
+# # Pair "name:fast" or "name:ultrafast" with "name" to advertise each tier.
+# # Clients can request the tier by model suffix or set service_tier to "fast" or "ultrafast".
 # # Mark included keys in routing.resources. A route with included capacity never
 # # fails over to purchased credit. A paid-only tier can be requested directly.
 # model-routes:
@@ -894,6 +896,10 @@ upstream:
 #             only: ["wafer", "relace"]
 #             order: ["wafer", "relace"]
 #             allow_fallbacks: false
+#   - alias: "deepseek-v4.1-flash:fast"
+#     targets:
+#       - provider: "opencode-go"
+#         model: "deepseek-v4.1-flash:fast"
 #   - alias: "deepseek-v4.1-flash:ultrafast"
 #     targets:
 #       - provider: "openrouter"

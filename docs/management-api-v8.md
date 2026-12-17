@@ -195,7 +195,7 @@ it supports in `service_tiers`, and has no `service_tiers` field when it has non
 
 ```json
 {"id": "deepseek-v4.1-flash", "object": "model", "owned_by": "mistral",
- "service_tiers": [{"id": "ultrafast", "name": "Ultrafast"}]}
+ "service_tiers": [{"id": "fast", "name": "Fast"}, {"id": "ultrafast", "name": "Ultrafast"}]}
 ```
 
 Each tier is `{"id", "name", "description"?}`. Codex models list the tiers of the
@@ -218,12 +218,16 @@ ending in `:fast` or `:ultrafast` remains a literal ID, as does an unpaired rout
 Plugin model routers see the original request. Their chosen target runs with
 the resolved model and tier.
 
-For DeepSeek V4.1 Flash, request `deepseek-v4.1-flash:ultrafast`
-or send `"service_tier": "ultrafast"` with `deepseek-v4.1-flash`.
-The example route sends `deepseek/deepseek-v4.1-flash-1214` to OpenRouter
-with `service_tier` set to `ultrafast`. It restricts `provider.only` and
-`provider.order` to `fireworks/ultrafast` and disables provider fallback.
-The provider configuration maps the public alias to the current checkpoint.
+The [example configuration](../config.example.yaml) offers two speed tiers for DeepSeek V4.1 Flash.
+
+- Request `deepseek-v4.1-flash:fast` or set `"service_tier": "fast"` on
+  `deepseek-v4.1-flash`. The `opencode-go` provider maps the Fast alias to
+  [OpenCode Go’s `deepseek-v4.1-flash-fast` model](https://opencode.ai/zen/go/v1/models).
+  The model ID selects Fast, so the proxy omits `service_tier` and `speed` upstream.
+- Request `deepseek-v4.1-flash:ultrafast` or set `"service_tier": "ultrafast"`.
+  The proxy sends `deepseek/deepseek-v4.1-flash-1214` to OpenRouter with
+  `service_tier` set to `ultrafast`. It restricts `provider.only` and
+  `provider.order` to `fireworks/ultrafast` and disables provider fallback.
 
 The server tries subscription capacity before bundled credit. It uses purchased
 credit only when the requested model and tier have no included target.
