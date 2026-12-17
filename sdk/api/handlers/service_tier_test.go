@@ -5,12 +5,14 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
 	internalconfig "github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/runtime/executor"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/util"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	coreexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
 	sdkconfig "github.com/router-for-me/CLIProxyAPI/v8/sdk/config"
@@ -52,6 +54,93 @@ func TestPluginRouterProviderDecisionRejectsUnsupportedSpeedTier(t *testing.T) {
 	}
 }
 
+func newCompatTierHandler(t *testing.T, cfg *internalconfig.Config) *BaseAPIHandler {
+	t.Helper()
+	manager := coreauth.NewManager(nil, &coreauth.PolicySelector{}, nil)
+	manager.SetConfig(cfg)
+	for _, compat := range cfg.OpenAICompatibility {
+		provider := util.OpenAICompatibleProviderKey(compat.Name)
+		manager.RegisterExecutor(executor.NewOpenAICompatExecutor(provider, cfg))
+		auth := &coreauth.Auth{ID: "e2e-" + compat.Name, Provider: provider, Status: coreauth.StatusActive, Attributes: map[string]string{
+			"base_url": compat.BaseURL, "api_key": "test", "compat_name": compat.Name, "provider_key": provider,
+		}}
+		if _, err := manager.Register(t.Context(), auth); err != nil {
+			t.Fatal(err)
+		}
+		var models []*registry.ModelInfo
+		for _, model := range compat.Models {
+			id := model.Alias
+			if id == "" {
+				id = model.Name
+			}
+			models = append(models, &registry.ModelInfo{ID: id, MetadataModelID: model.Name})
+		}
+		registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, models)
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
+	}
+	return NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+}
+
+func TestDeepSeekFastViaOpenCodeGo(t *testing.T) {
+	const alias = "deepseek-v4.1-flash"
+	const fast = alias + ":fast"
+	const upstream = "deepseek-v4.1-flash-fast"
+	const provider = "openai-compatible-opencode-go"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		got := gjson.ParseBytes(body)
+		if r.URL.Path != "/zen/go/v1/chat/completions" || got.Get("model").String() != upstream ||
+			got.Get("service_tier").Exists() || got.Get("speed").Exists() || got.Get("provider").Exists() {
+			t.Errorf("unexpected OpenCode Go request: %s %s", r.URL.Path, body)
+		}
+		if got.Get("stream").Bool() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, `data: {"id":"c","object":"chat.completion.chunk","model":"`+upstream+`","choices":[{"index":0,"delta":{"content":"ok"}}]}`+"\n\ndata: [DONE]\n\n")
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"id":"c","object":"chat.completion","model":"`+upstream+`","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`)
+	}))
+	defer server.Close()
+
+	baseURL := server.URL + "/zen/go/v1"
+	cfg := &internalconfig.Config{OpenAICompatibility: []internalconfig.OpenAICompatibility{{
+		Name: "opencode-go", BaseURL: baseURL, Models: []internalconfig.OpenAICompatibilityModel{{Name: alias}, {Name: upstream, Alias: fast}},
+	}}}
+	cfg.Routing.Resources = map[string]string{provider: "subscription"}
+	cfg.ModelRoutes = []sdkconfig.ModelRoute{
+		{Alias: alias, Targets: []sdkconfig.ModelRouteTarget{{Provider: "opencode-go", Model: alias}}},
+		{Alias: fast, Targets: []sdkconfig.ModelRouteTarget{{Provider: "opencode-go", Model: fast}}},
+	}
+	handler := newCompatTierHandler(t, cfg)
+
+	for _, tc := range []struct{ model, fields string }{
+		{fast, ""},
+		{alias, `"service_tier":"fast",`},
+		{alias, `"service_tier":"priority",`},
+	} {
+		request := []byte(`{"model":"` + tc.model + `",` + tc.fields + `"messages":[{"role":"user","content":"hi"}]}`)
+		body, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), "openai", tc.model, request, "")
+		if errMsg != nil {
+			t.Fatalf("%s: %v", request, errMsg.Error)
+		}
+		if got := gjson.GetBytes(body, "model").String(); got != alias {
+			t.Fatalf("response model = %q, want %q", got, alias)
+		}
+	}
+	request := []byte(`{"model":"` + alias + `","speed":"fast","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+	data, _, errs := handler.ExecuteStreamWithAuthManager(t.Context(), "openai", alias, request, "")
+	if out, errMsg := collectRouteStream(t, data, errs); errMsg != nil || !strings.Contains(out, `"model":"`+alias+`"`) {
+		t.Fatalf("stream = %q, error = %v", out, errMsg)
+	}
+
+	// A standard-only Go account cannot satisfy a Fast request.
+	registry.GetGlobalRegistry().RegisterClient("e2e-opencode-go", provider, []*registry.ModelInfo{{ID: alias}})
+	if _, _, errMsg := handler.ExecuteWithAuthManager(t.Context(), "openai", fast, []byte(`{"model":"`+fast+`"}`), ""); errMsg == nil || errMsg.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("Fast without the native model should return 503, got %+v", errMsg)
+	}
+}
+
 type capturedUpstream struct {
 	mu   sync.Mutex
 	path string
@@ -63,7 +152,6 @@ type capturedUpstream struct {
 func TestDeepSeekUltrafastViaOpenRouter(t *testing.T) {
 	const alias = "deepseek-v4.1-flash"
 	const upstream = "deepseek/deepseek-v4.1-flash-1214"
-	const provider = "openai-compatible-openrouter"
 	var captured capturedUpstream
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -92,22 +180,11 @@ func TestDeepSeekUltrafastViaOpenRouter(t *testing.T) {
 			},
 		}}},
 	}
-	manager := coreauth.NewManager(nil, &coreauth.PolicySelector{}, nil)
-	manager.SetConfig(cfg)
-	manager.RegisterExecutor(executor.NewOpenAICompatExecutor(provider, cfg))
-	auth := &coreauth.Auth{ID: "e2e-openrouter", Provider: provider, Status: coreauth.StatusActive, Attributes: map[string]string{
-		"base_url": server.URL + "/api/v1", "api_key": "test", "compat_name": "openrouter", "provider_key": provider,
-	}}
-	if _, err := manager.Register(t.Context(), auth); err != nil {
-		t.Fatal(err)
-	}
-	registry.GetGlobalRegistry().RegisterClient(auth.ID, provider, []*registry.ModelInfo{{ID: alias}})
-	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(auth.ID) })
-	handler := NewBaseAPIHandlers(&cfg.SDKConfig, manager)
+	handler := newCompatTierHandler(t, cfg)
 
 	ctx := t.Context()
 	if _, _, errMsg := handler.ExecuteWithAuthManager(ctx, "openai", alias+":fast", []byte(`{"model":"`+alias+`:fast"}`), ""); errMsg == nil || errMsg.StatusCode != http.StatusServiceUnavailable {
-		t.Fatalf("retired Fast route should be unavailable, got %+v", errMsg)
+		t.Fatalf("Fast should be unavailable with OpenRouter alone, got %+v", errMsg)
 	}
 	captured.mu.Lock()
 	called := captured.path != ""

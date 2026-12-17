@@ -67,25 +67,33 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != 8317 || len(cfg.APIKeys) != 3 || len(cfg.GeminiKey) != 3 || len(cfg.CodexKey) != 1 || len(cfg.ClaudeKey) != 2 || len(cfg.VertexCompatAPIKey) != 1 || len(cfg.XAIKey) != 1 || len(cfg.MetaKey) != 1 || len(cfg.InteractionsKey) != 1 || len(cfg.OpenAICompatibility) != 3 || len(cfg.ModelRoutes) != 2 {
+	if cfg.Port != 8317 || len(cfg.APIKeys) != 3 || len(cfg.GeminiKey) != 3 || len(cfg.CodexKey) != 1 || len(cfg.ClaudeKey) != 2 || len(cfg.VertexCompatAPIKey) != 1 || len(cfg.XAIKey) != 1 || len(cfg.MetaKey) != 1 || len(cfg.InteractionsKey) != 1 || len(cfg.OpenAICompatibility) != 3 || len(cfg.ModelRoutes) != 3 {
 		t.Fatal("v8 example fields did not reach runtime config")
 	}
 	const alias = "deepseek-v4.1-flash"
-	var upstream string
+	var upstream, fastUpstream string
 	for _, provider := range cfg.OpenAICompatibility {
-		if provider.Name == "openrouter" {
-			for _, model := range provider.Models {
-				if model.Alias == alias {
-					upstream = model.Name
-				}
+		for _, model := range provider.Models {
+			switch {
+			case provider.Name == "openrouter" && model.Alias == alias:
+				upstream = model.Name
+			case provider.Name == "opencode-go" && model.Alias == alias+":fast":
+				fastUpstream = model.Name
 			}
 		}
+	}
+	if fastUpstream != "deepseek-v4.1-flash-fast" {
+		t.Fatalf("OpenCode Go Fast model = %q", fastUpstream)
 	}
 	if upstream != "deepseek/deepseek-v4.1-flash-1214" {
 		t.Fatalf("OpenRouter checkpoint = %q", upstream)
 	}
 	if _, ok := cfg.LookupModelRoute(alias); !ok {
 		t.Fatal("missing DeepSeek base route")
+	}
+	fast, ok := cfg.LookupModelRoute(alias + ":fast")
+	if !ok || len(fast.Targets) != 1 || fast.Targets[0].Provider != "opencode-go" || fast.Targets[0].Model != alias+":fast" || len(fast.Targets[0].Params) != 0 {
+		t.Fatalf("unexpected DeepSeek Fast route: %+v", fast)
 	}
 	ultra, ok := cfg.LookupModelRoute(alias + ":ultrafast")
 	if !ok || len(ultra.Targets) != 1 || ultra.Targets[0].Provider != "openrouter" || ultra.Targets[0].Model != alias {
