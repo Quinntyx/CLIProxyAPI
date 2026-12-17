@@ -461,7 +461,11 @@ func dedupeStrings(values []string) []string {
 
 // ResetQuota clears quota/cooldown state for an auth and resumes registry routing.
 func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []string, error) {
-	a, models, err := m.resetQuotaGuarded(ctx, authID, nil)
+	var previous *Auth
+	a, models, err := m.resetQuotaGuarded(ctx, authID, func(current *Auth) bool {
+		previous = current.Clone()
+		return true
+	})
 	if err != nil || a == nil || a.Provider != "codex" || a.Disabled || a.Status == StatusDisabled {
 		return a, models, err
 	}
@@ -473,7 +477,7 @@ func (m *Manager) ResetQuota(ctx context.Context, authID string) (*Auth, []strin
 		b = policy.Controller
 	}
 	if b.enabled() {
-		b.pollAndObserve(ctx, a)
+		b.pollResetQuota(ctx, a, previous)
 	}
 	return a, models, nil
 }

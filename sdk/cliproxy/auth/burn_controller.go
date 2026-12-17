@@ -33,6 +33,7 @@ type BurnController struct {
 
 	list                        func() []*Auth
 	pollQuota                   func(context.Context, *Auth) (QuotaState, error)
+	wait                        func(context.Context, time.Duration) error
 	quotaObservers              []func(context.Context, *Auth, QuotaState)
 	now                         func() time.Time
 	lastTokenTPS, lastOutputTPS float64
