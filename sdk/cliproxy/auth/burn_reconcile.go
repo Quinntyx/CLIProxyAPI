@@ -35,6 +35,104 @@ func codexCooldownWindow(signals map[string]string, recoverAt time.Time) int {
 	return window
 }
 
+// isCodexQuotaLimitError reports whether an error represents an exhausted Codex quota window.
+func isCodexQuotaLimitError(e *Error) bool {
+	return e != nil && e.HTTPStatus == 429 && (strings.Contains(e.Message, "usage_limit_reached") || e.Code == "usage_limit_reached")
+}
+
+// codexQuotaObservationResets validates a fresh Codex usage snapshot and returns
+// the reset deadline for each observed quota window in minutes.
+func codexQuotaObservationResets(a *Auth, q QuotaState, now time.Time) (map[int]int64, bool) {
+	if a == nil || a.Provider != "codex" {
+		return nil, false
+	}
+	h := make(map[string]string, len(q.Signals))
+	for k, v := range q.Signals {
+		h[strings.ToLower(k)] = v
+	}
+	if q.ObservedAt.IsZero() || q.ObservedAt.Before(now.Add(-time.Minute)) || q.ObservedAt.After(now.Add(time.Minute)) || h["x-codex-allowed"] == "false" || h["x-codex-limit-reached"] == "true" {
+		return nil, false
+	}
+	resets := map[int]int64{}
+	for _, prefix := range []string{"x-codex-primary-", "x-codex-secondary-"} {
+		minutes, err := strconv.Atoi(h[prefix+"window-minutes"])
+		if err != nil || resets[minutes] != 0 {
+			return nil, false
+		}
+		capKey := ""
+		switch minutes {
+		case 300:
+			capKey = "five_hour_cap_percent"
+		case 10080:
+			capKey = "weekly_cap_percent"
+		default:
+			return nil, false
+		}
+		used, err := strconv.ParseFloat(h[prefix+"used-percent"], 64)
+		if err != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
+			return nil, false
+		}
+		cap, _ := capValue(a, capKey)
+		if used >= cap {
+			return nil, false
+		}
+		reset, err := strconv.ParseInt(h[prefix+"reset-at"], 10, 64)
+		if err != nil || !time.Unix(reset, 0).After(now) {
+			return nil, false
+		}
+		resets[minutes] = reset
+	}
+	return resets, true
+}
+
+// codexQuotaRefillConfirmed reports whether the observed windows prove that a
+// previously exhausted Codex quota window advanced to a new reset cycle.
+func codexQuotaRefillConfirmed(a *Auth, resets map[int]int64) bool {
+	if a == nil || len(resets) == 0 {
+		return false
+	}
+	confirmed := func(q QuotaState) bool {
+		minutes := q.CooldownWindowMinutes
+		if minutes == 0 {
+			minutes = codexCooldownWindow(a.Quota.Signals, q.NextRecoverAt)
+		}
+		return minutes != 0 && !q.NextRecoverAt.IsZero() && resets[minutes] > q.NextRecoverAt.Unix()+2
+	}
+	if confirmed(a.Quota) {
+		return true
+	}
+	if a.Quota.Exceeded && a.Quota.Reason == "credential_quota" {
+		return false
+	}
+	// A different model's window cannot release a credential-wide block.
+	for _, s := range a.ModelStates {
+		if s != nil && isCodexQuotaLimitError(s.LastError) && confirmed(s.Quota) {
+			return true
+		}
+	}
+	return false
+}
+
+// codexQuotaResetNeedsConfirmation reports whether the pre-reset snapshot still
+// identifies a failed Codex window whose replacement must be observed upstream.
+func codexQuotaResetNeedsConfirmation(a *Auth) bool {
+	if a == nil || a.Provider != "codex" {
+		return false
+	}
+	hasWindow := func(q QuotaState) bool {
+		return q.CooldownWindowMinutes != 0 || codexCooldownWindow(a.Quota.Signals, q.NextRecoverAt) != 0
+	}
+	if hasWindow(a.Quota) {
+		return true
+	}
+	for _, s := range a.ModelStates {
+		if s != nil && hasWindow(s.Quota) {
+			return true
+		}
+	}
+	return false
+}
+
 // ReconcilePolledQuota restores quota-blocked routing after an authoritative
 // refill. It does not clear authentication errors, unrelated rate limits, caps,
 // disabled credentials, newer failures, or model restrictions.
@@ -54,9 +152,7 @@ func (m *Manager) ReconcilePolledQuota(ctx context.Context, polled *Auth, q Quot
 		if current.Disabled || current.Status == StatusDisabled || current.Generation != polled.Generation || current.RegistrationEpoch != polled.RegistrationEpoch || hasUnauthorizedAuthFailure(current) {
 			return false
 		}
-		quotaError := func(e *Error) bool {
-			return e != nil && e.HTTPStatus == 429 && (strings.Contains(e.Message, "usage_limit_reached") || e.Code == "usage_limit_reached")
-		}
+		quotaError := isCodexQuotaLimitError
 		hasQuotaFailure := quotaError(current.LastError)
 		if current.LastError != nil && !hasQuotaFailure {
 			return false
@@ -88,53 +184,8 @@ func (m *Manager) ReconcilePolledQuota(ctx context.Context, polled *Auth, q Quot
 		}
 		// Both windows must be explicitly observed, below their operator cap, and
 		// valid. A genuine refill must have advanced the failed window's deadline.
-		resets := map[int]int64{}
-		for _, prefix := range []string{"x-codex-primary-", "x-codex-secondary-"} {
-			minutes, e := strconv.Atoi(h[prefix+"window-minutes"])
-			if e != nil || resets[minutes] != 0 {
-				return false
-			}
-			capKey := ""
-			switch minutes {
-			case 300:
-				capKey = "five_hour_cap_percent"
-			case 10080:
-				capKey = "weekly_cap_percent"
-			default:
-				return false
-			}
-			used, e := strconv.ParseFloat(h[prefix+"used-percent"], 64)
-			if e != nil || math.IsNaN(used) || math.IsInf(used, 0) || used < 0 {
-				return false
-			}
-			cap, _ := capValue(current, capKey)
-			if used >= cap {
-				return false
-			}
-			reset, e := strconv.ParseInt(h[prefix+"reset-at"], 10, 64)
-			if e != nil || !time.Unix(reset, 0).After(now) {
-				return false
-			}
-			resets[minutes] = reset
-		}
-		confirmed := func(q QuotaState) bool {
-			minutes := q.CooldownWindowMinutes
-			if minutes == 0 {
-				minutes = codexCooldownWindow(current.Quota.Signals, q.NextRecoverAt)
-			}
-			return minutes != 0 && !q.NextRecoverAt.IsZero() && resets[minutes] > q.NextRecoverAt.Unix()+2
-		}
-		refill := confirmed(current.Quota)
-		// A different model's window cannot release a credential-wide block.
-		if !refill && !credentialCooldown {
-			for _, s := range current.ModelStates {
-				if s != nil && quotaError(s.LastError) && confirmed(s.Quota) {
-					refill = true
-					break
-				}
-			}
-		}
-		if !refill {
+		resets, valid := codexQuotaObservationResets(current, q, now)
+		if !valid || !codexQuotaRefillConfirmed(current, resets) {
 			return false
 		}
 		current.Quota.Signals = q.Clone().Signals

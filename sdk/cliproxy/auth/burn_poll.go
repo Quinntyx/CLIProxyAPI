@@ -129,6 +129,75 @@ func (b *BurnController) pollAndObserve(ctx context.Context, a *Auth) (QuotaStat
 	return q, true
 }
 
+var codexResetPollDelays = []time.Duration{
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+	1 * time.Second,
+	2 * time.Second,
+	4 * time.Second,
+}
+
+const codexResetConfirmTimeout = 15 * time.Second
+
+func waitForPoll(ctx context.Context, delay time.Duration) error {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (b *BurnController) waitContext(ctx context.Context, delay time.Duration) error {
+	if b.wait != nil {
+		return b.wait(ctx, delay)
+	}
+	return waitForPoll(ctx, delay)
+}
+
+// pollResetQuota confirms a Codex reset upstream before returning from the reset
+// API call. Some seats keep serving the pre-reset snapshot briefly after the burn
+// succeeds; retrying with backoff closes that propagation race without delaying the
+// credential state swap, which already happened under the manager lock.
+func (b *BurnController) pollResetQuota(ctx context.Context, a, previous *Auth) {
+	if a == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !codexQuotaResetNeedsConfirmation(previous) {
+		b.pollAndObserve(ctx, a)
+		return
+	}
+	resetCtx, cancel := context.WithTimeout(ctx, codexResetConfirmTimeout)
+	defer cancel()
+	confirmed := func(q QuotaState, ok bool) bool {
+		if !ok {
+			return false
+		}
+		resets, valid := codexQuotaObservationResets(previous, q, b.now())
+		return valid && codexQuotaRefillConfirmed(previous, resets)
+	}
+	if q, ok := b.pollAndObserve(resetCtx, a); confirmed(q, ok) {
+		return
+	}
+	for _, delay := range codexResetPollDelays {
+		if err := b.waitContext(resetCtx, delay); err != nil {
+			return
+		}
+		if resetCtx.Err() != nil {
+			return
+		}
+		if q, ok := b.pollAndObserve(resetCtx, a); confirmed(q, ok) {
+			return
+		}
+	}
+	log.WithField("auth_id", a.ID).Debug("codex quota reset was not confirmed before retry budget")
+}
+
 // pollCodexQuota uses the selected credential's current refreshed token and account ID.
 // OAuth tokens and response bodies are never persisted in burn history or logs.
 func pollCodexQuota(ctx context.Context, a *Auth) (QuotaState, error) {

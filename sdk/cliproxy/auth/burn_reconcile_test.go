@@ -29,15 +29,24 @@ func TestResetQuotaRefreshesRoutingBeforeFirstRetry(t *testing.T) {
 			now := time.Now()
 			b := NewBurnController()
 			b.cfg.Enabled = true
+			var waits []time.Duration
+			b.wait = func(ctx context.Context, delay time.Duration) error {
+				waits = append(waits, delay)
+				return nil
+			}
 			selector := newRoutingSelectorForTest(now)
 			selector.Controller = b
 			m := NewManager(nil, selector, nil)
 			oldReset := now.Add(48 * time.Hour)
 			a := &Auth{ID: "reset-seat", Provider: "codex", Status: StatusError, Unavailable: true, NextRetryAfter: oldReset}
+			a.Quota = burnTestQuota(now.Add(-time.Minute), 0, 100, now.Add(time.Hour), oldReset)
+			a.Quota.Exceeded = true
+			a.Quota.Reason = "credential_quota"
+			a.Quota.NextRecoverAt = oldReset
+			a.Quota.CooldownWindowMinutes = 10080
 			if tc.capPercent > 0 {
 				a.Metadata = map[string]any{"weekly_cap_percent": tc.capPercent}
 			}
-			a.Quota = burnTestQuota(now.Add(-time.Minute), 0, 100, now.Add(time.Hour), oldReset)
 			b.Observe(a, a.Quota, now)
 			if _, err := m.Register(t.Context(), a); err != nil {
 				t.Fatal(err)
@@ -61,10 +70,67 @@ func TestResetQuotaRefreshesRoutingBeforeFirstRetry(t *testing.T) {
 			if (picked != nil) != tc.wantReady || (err == nil) != tc.wantReady {
 				t.Fatalf("first retry ready = %v, want %v: %v", picked != nil, tc.wantReady, err)
 			}
-			if calls != 1 {
-				t.Fatalf("quota polls = %d, want 1", calls)
+			wantCalls := 1
+			if !tc.wantReady {
+				wantCalls += len(codexResetPollDelays)
+				if len(waits) != len(codexResetPollDelays) {
+					t.Fatalf("backoff waits = %v, want %v", waits, codexResetPollDelays)
+				}
+			} else if len(waits) != 0 {
+				t.Fatalf("confirmed refill should not backoff, got %v", waits)
+			}
+			if calls != wantCalls {
+				t.Fatalf("quota polls = %d, want %d", calls, wantCalls)
 			}
 		})
+	}
+}
+
+func TestResetQuotaBacksOffUntilObservedRefillIsConfirmed(t *testing.T) {
+	now := time.Now()
+	b := NewBurnController()
+	b.cfg.Enabled = true
+	var waits []time.Duration
+	b.wait = func(ctx context.Context, delay time.Duration) error {
+		waits = append(waits, delay)
+		return nil
+	}
+	selector := newRoutingSelectorForTest(now)
+	selector.Controller = b
+	m := NewManager(nil, selector, nil)
+	oldReset := now.Add(48 * time.Hour)
+	a := &Auth{ID: "reset-race-seat", Provider: "codex", Status: StatusError, Unavailable: true, NextRetryAfter: oldReset}
+	a.Quota = burnTestQuota(now.Add(-time.Minute), 0, 100, now.Add(time.Hour), oldReset)
+	a.Quota.Exceeded = true
+	a.Quota.Reason = "credential_quota"
+	a.Quota.NextRecoverAt = oldReset
+	a.Quota.CooldownWindowMinutes = 10080
+	b.Observe(a, a.Quota, now)
+	if _, err := m.Register(t.Context(), a); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	b.pollQuota = func(ctx context.Context, auth *Auth) (QuotaState, error) {
+		calls++
+		if calls < 3 {
+			// The reset endpoint still serves the pre-reset window with the old deadline.
+			return burnTestQuota(now, 0, 0, now.Add(5*time.Hour), oldReset), nil
+		}
+		return burnTestQuota(now, 0, 0, now.Add(5*time.Hour), now.Add(7*24*time.Hour)), nil
+	}
+	updated, _, err := m.ResetQuota(t.Context(), a.ID)
+	if err != nil || updated == nil || updated.Unavailable {
+		t.Fatalf("reset failed: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("quota polls = %d, want 3", calls)
+	}
+	if len(waits) != 2 || waits[0] != codexResetPollDelays[0] || waits[1] != codexResetPollDelays[1] {
+		t.Fatalf("backoff waits = %v, want %v", waits, codexResetPollDelays[:2])
+	}
+	picked, err := selector.Pick(t.Context(), "codex", "model", exec.Options{}, m.List())
+	if picked == nil || err != nil {
+		t.Fatalf("confirmed seat not ready: picked=%v err=%v", picked, err)
 	}
 }
 
