@@ -24,6 +24,9 @@ func ApplyCodexSpeedTier(body []byte, opts cliproxyexecutor.Options, model strin
 		return body
 	}
 	body = servicetier.StripBody(body)
+	if tier == servicetier.Normal || tier == servicetier.Free {
+		return body
+	}
 	if updated, errSet := sjson.SetBytes(body, "service_tier", registry.CodexServiceTier(model, tier)); errSet == nil {
 		body = updated
 	}
@@ -49,6 +52,9 @@ func ApplyClaudeSpeedTier(body []byte, opts cliproxyexecutor.Options, model stri
 		return dropForeignClaudeServiceTier(body)
 	}
 	body = servicetier.StripBody(body)
+	if tier := owedSpeedTier(opts); tier == servicetier.Normal || tier == servicetier.Free {
+		return body
+	}
 	if !registry.ClaudeSupportsFastMode(model) && !claudeClientSentSpeed(opts) {
 		return body
 	}

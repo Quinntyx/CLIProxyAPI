@@ -68,7 +68,14 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 		suffix = parsed.RawSuffix
 	}
 	targets := make([]modelRouteTarget, 0, len(route.Targets))
-	if tier := execOptions.speedTier.apply; tier != "" {
+	tier := execOptions.speedTier.apply
+	if tier == "" && (execOptions.speedTier.usage == "" || execOptions.speedTier.usage == "auto") {
+		for _, candidate := range []string{servicetier.Free, servicetier.Normal} {
+			if paired, found := h.Cfg.LookupModelRoute(servicetier.TierModel(alias, candidate)); found {
+				targets = h.appendModelRouteTargets(targets, paired, alias, suffix, candidate)
+			}
+		}
+	} else if tier != "" {
 		if tierRoute, okTier := h.Cfg.LookupModelRoute(servicetier.TierModel(alias, tier)); okTier {
 			targets = h.appendModelRouteTargets(targets, tierRoute, alias, suffix, tier)
 		}
@@ -76,29 +83,41 @@ func (h *BaseAPIHandler) resolveModelRoute(modelName string, execOptions modelEx
 	// The base route serves a request without a tier, a tier without its own
 	// route, and a tier route whose targets all failed. Every target owes the
 	// tier, so selection skips targets that cannot serve it.
-	targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
+	if tier != servicetier.Free || len(targets) == 0 {
+		targets = h.appendModelRouteTargets(targets, route, alias, suffix, "")
+	}
 	// Decide which targets may be used before attempting any of them. A
 	// standard-only subscription must not mask an explicitly requested paid tier.
 	var ordered []modelRouteTarget
 	included := false
 	for _, target := range targets {
-		meta := map[string]any{coreexecutor.SpeedTierMetadataKey: execOptions.speedTier.apply, coreexecutor.ModelRouteParamsMetadataKey: target.Params}
+		meta := map[string]any{coreexecutor.SpeedTierMetadataKey: target.options(execOptions).speedTier.apply, coreexecutor.ModelRouteParamsMetadataKey: target.Params}
 		passes := h.AuthManager.ModelFunding([]string{target.Provider}, target.Model, coreexecutor.Options{Metadata: meta})
 		if len(passes) == 0 {
 			ordered = append(ordered, target)
 			continue
 		}
 		for _, pass := range passes {
-			included = included || !pass.Paid()
+			if target.TierRoute != servicetier.Free {
+				included = included || !pass.Paid()
+			}
 			target.funding = pass
 			ordered = append(ordered, target)
 		}
 	}
 	if included {
-		ordered = slices.DeleteFunc(ordered, func(t modelRouteTarget) bool { return t.funding.Paid() })
+		ordered = slices.DeleteFunc(ordered, func(t modelRouteTarget) bool { return t.TierRoute != servicetier.Free && t.funding.Paid() })
 	}
 	if _, managed := h.AuthManager.Selector().(*coreauth.PolicySelector); managed {
-		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int { return cmp.Compare(a.funding, b.funding) })
+		slices.SortStableFunc(ordered, func(a, b modelRouteTarget) int {
+			if a.TierRoute == servicetier.Free && b.TierRoute != servicetier.Free {
+				return -1
+			}
+			if b.TierRoute == servicetier.Free && a.TierRoute != servicetier.Free {
+				return 1
+			}
+			return cmp.Compare(a.funding, b.funding)
+		})
 	}
 	targets = ordered
 	return targets, len(targets) > 0
@@ -140,6 +159,9 @@ func (h *BaseAPIHandler) modelRouteProviderKey(provider string) string {
 }
 
 func (t *modelRouteTarget) options(execOptions modelExecutionOptions) modelExecutionOptions {
+	if t.TierRoute == servicetier.Free {
+		execOptions.speedTier = requestSpeedTier{apply: servicetier.Free, usage: servicetier.Free}
+	}
 	execOptions.ForcedProvider = t.Provider
 	execOptions.modelRoute = t
 	return execOptions

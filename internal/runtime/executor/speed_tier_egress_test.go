@@ -36,6 +36,7 @@ func TestCodexExecutorWritesSpeedTierAsServiceTier(t *testing.T) {
 		override string
 		want     string
 	}{
+		{name: "normal clears client fast", tier: "normal", want: ""},
 		{name: "fast", tier: "fast", want: "priority"},
 		{name: "fast stream", tier: "fast", stream: true, want: "priority"},
 		// gpt-5.5's catalog entry offers priority only, so Ultrafast degrades to it.

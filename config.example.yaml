@@ -798,7 +798,7 @@ upstream:
 #   openai-compatibility:
 #     - name: "openrouter" # The name of the provider; it will be used in the user agent and other places.
 #       disabled: false # optional: set to true to disable this provider without removing it
-#       prefix: "test" # optional: require calls like "test/kimi-k2" to target this provider's credentials
+#       prefix: "" # Leave empty for the GLM routes below.
 #       base-url: "https://openrouter.ai/api/v1" # The base URL of the provider.
 #       support-prompt-cache-key: false # optional: derive prompt_cache_key for requests from all input protocols
 #       disable-cooling: false # optional provider override: true disables cooling, false enables it; omit to inherit global
@@ -824,6 +824,10 @@ upstream:
 #           # proxy-url: "direct" # optional: explicit direct connect for this credential
 #         - api-key: "sk-or-v1-...b781" # without proxy-url
 #       models: # The models supported by the provider.
+#         - name: "z-ai/glm-5.3:free"
+#           alias: "z-ai/glm-5.3:free"
+#         - name: "z-ai/glm-5.3"
+#           alias: "z-ai/glm-5.3"
 #         - name: "moonshotai/kimi-k2:free" # The actual model name.
 #           alias: "kimi-k2"               # The alias used in the API.
 #           display-name: "Kimi K2"         # optional catalog display name
@@ -878,11 +882,20 @@ upstream:
 # # openai-compatibility name or a built-in provider key (for example claude or codex);
 # # "model" is a model id that provider serves. "params" sets payload JSON paths for that
 # # target on OpenAI-compatible providers; requests.payload rules still apply afterwards.
-# # Pair "name:fast" or "name:ultrafast" with "name" to advertise each tier.
-# # Clients can request the tier by model suffix or set service_tier to "fast" or "ultrafast".
+# # Pair an alias with :free, :normal, :fast or :ultrafast. Clients can also set service_tier.
+# # Bare glm-5.3 tries Free first and may spend OpenRouter credit on the base route.
+# # Use glm-5.3:free to require a free upstream model, or :normal to skip upgrades.
 # # Mark included keys in routing.resources. A route with included capacity never
 # # fails over to purchased credit. A paid-only tier can be requested directly.
 # model-routes:
+#   - alias: "glm-5.3"
+#     targets:
+#       - provider: "openrouter"
+#         model: "z-ai/glm-5.3"
+#   - alias: "glm-5.3:free"
+#     targets:
+#       - provider: "openrouter"
+#         model: "z-ai/glm-5.3:free"
 #   - alias: "deepseek-v4.1-flash"
 #     targets:
 #       - provider: "mistral"
