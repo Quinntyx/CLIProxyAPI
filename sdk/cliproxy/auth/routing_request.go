@@ -39,12 +39,20 @@ func (r routingRequest) supports(a *Auth) bool {
 	if r.floor == "" {
 		return true
 	}
+	model := canonicalModelKey(r.model)
+	_, tier := servicetier.SplitModel(model)
+	// A free request must resolve to a free upstream ID, even inside a model pool.
+	if r.floor == servicetier.Free {
+		return tier == servicetier.Free
+	}
+	if r.floor == servicetier.Normal {
+		return (tier == "" || tier == servicetier.Normal) && (r.routeTier == "" || r.routeTier == servicetier.Normal)
+	}
 	// A client's tier field alone cannot establish upstream support.
 	if r.routeTier != "" && isConfiguredOpenAICompatAuth(a) {
 		return r.routeTier == r.floor || r.routeTier == servicetier.Ultrafast
 	}
-	model := canonicalModelKey(r.model)
-	if _, tier := servicetier.SplitModel(model); tier != "" {
+	if tier != "" {
 		return tier == r.floor || tier == servicetier.Ultrafast
 	}
 	switch a.Provider {

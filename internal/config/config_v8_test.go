@@ -67,8 +67,14 @@ func TestV8ExampleLoadsAndRoundTrips(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.Port != 8317 || len(cfg.APIKeys) != 3 || len(cfg.GeminiKey) != 3 || len(cfg.CodexKey) != 1 || len(cfg.ClaudeKey) != 2 || len(cfg.VertexCompatAPIKey) != 1 || len(cfg.XAIKey) != 1 || len(cfg.MetaKey) != 1 || len(cfg.InteractionsKey) != 1 || len(cfg.OpenAICompatibility) != 3 || len(cfg.ModelRoutes) != 3 {
+	if cfg.Port != 8317 || len(cfg.APIKeys) != 3 || len(cfg.GeminiKey) != 3 || len(cfg.CodexKey) != 1 || len(cfg.ClaudeKey) != 2 || len(cfg.VertexCompatAPIKey) != 1 || len(cfg.XAIKey) != 1 || len(cfg.MetaKey) != 1 || len(cfg.InteractionsKey) != 1 || len(cfg.OpenAICompatibility) != 3 || len(cfg.ModelRoutes) != 5 {
 		t.Fatal("v8 example fields did not reach runtime config")
+	}
+	for _, slug := range []string{"glm-5.3", "glm-5.3:free"} {
+		route, found := cfg.LookupModelRoute(slug)
+		if !found || len(route.Targets) != 1 || route.Targets[0].Provider != "openrouter" || route.Targets[0].Model != "z-ai/"+slug {
+			t.Fatalf("unexpected GLM route %+v", route)
+		}
 	}
 	const alias = "deepseek-v4.1-flash"
 	var upstream, fastUpstream string

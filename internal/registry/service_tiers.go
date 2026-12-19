@@ -205,7 +205,7 @@ func parseCodexServiceTiers(data []byte) map[string][]any {
 }
 
 // speedTierNames are the catalog display names of the canonical tiers.
-var speedTierNames = map[string]string{servicetier.Fast: "Fast", servicetier.Ultrafast: "Ultrafast"}
+var speedTierNames = map[string]string{servicetier.Free: "Free", servicetier.Normal: "Normal", servicetier.Fast: "Fast", servicetier.Ultrafast: "Ultrafast"}
 
 // routeSpeedTiersLocked pairs "<alias>:<tier>" routes with their "<alias>"
 // route. A paired tier alias is hidden from catalogs, and the base alias lists

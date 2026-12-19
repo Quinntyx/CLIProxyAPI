@@ -543,3 +543,55 @@ func TestModelRoutePaidToPaidFailover(t *testing.T) {
 		t.Fatalf("paid failover failed: %+v, %v", calls, errMsg)
 	}
 }
+
+func TestGLMFreeRoute(t *testing.T) {
+	const free = "z-ai/glm-5.3:free"
+	const normal = "z-ai/glm-5.3"
+	routes := []sdkconfig.ModelRoute{
+		{Alias: "glm-5.3", Targets: []sdkconfig.ModelRouteTarget{{Provider: "alpha", Model: normal}}},
+		{Alias: "glm-5.3:free", Targets: []sdkconfig.ModelRouteTarget{{Provider: "alpha", Model: free}}},
+	}
+	for _, tc := range []struct {
+		slug, body string
+		want       []string
+		fail       bool
+	}{
+		{"glm-5.3", "{}", []string{free, normal}, false},
+		{"glm-5.3:free", "{}", []string{free}, true},
+		{"glm-5.3", `{"service_tier":"free"}`, []string{free}, true},
+		{"glm-5.3:normal", `{"service_tier":"fast"}`, []string{normal}, false},
+		{"glm-5.3", `{"service_tier":"normal"}`, []string{normal}, false},
+	} {
+		t.Run(tc.slug+tc.body, func(t *testing.T) {
+			f := newRouteFixture(t, &routeTestExecutor{execute: func(req coreexecutor.Request) (coreexecutor.Response, error) {
+				if req.Model == free {
+					return coreexecutor.Response{}, upstreamStatusError(503, "overloaded")
+				}
+				return okBody(req)
+			}}, &routeTestExecutor{}, routes)
+			registry.GetGlobalRegistry().RegisterClient("route-alpha-auth", "openai-compatible-alpha", []*registry.ModelInfo{{ID: free}, {ID: normal}})
+			_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", tc.slug, []byte(tc.body), "")
+			calls := f.snapshot()
+			if (errMsg != nil) != tc.fail || len(calls) != len(tc.want) {
+				t.Fatalf("calls %+v, error %v", calls, errMsg)
+			}
+			for i, want := range tc.want {
+				if calls[i].model != want {
+					t.Fatalf("call %d = %s, want %s", i, calls[i].model, want)
+				}
+			}
+		})
+	}
+}
+
+func TestFreeRouteRejectsOrdinaryUpstream(t *testing.T) {
+	routes := []sdkconfig.ModelRoute{
+		{Alias: "glm", Targets: []sdkconfig.ModelRouteTarget{{Provider: "beta", Model: "glm-5.3-flash"}}},
+		{Alias: "glm:free", Targets: []sdkconfig.ModelRouteTarget{{Provider: "alpha", Model: "mimo-v2.6-pro"}}},
+	}
+	f := newRouteFixture(t, &routeTestExecutor{execute: okBody}, &routeTestExecutor{execute: okBody}, routes)
+	_, _, errMsg := f.handler.ExecuteWithAuthManager(t.Context(), "openai", "glm:free", []byte("{}"), "")
+	if calls := f.snapshot(); errMsg == nil || len(calls) != 0 {
+		t.Fatalf("expected rejection before dispatch, calls %+v, error %v", calls, errMsg)
+	}
+}

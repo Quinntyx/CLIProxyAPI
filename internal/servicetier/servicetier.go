@@ -11,6 +11,8 @@ import (
 )
 
 const (
+	Free   = "free"
+	Normal = "normal"
 	// Fast is the canonical fast tier (OpenAI "priority", Anthropic speed "fast").
 	Fast = "fast"
 	// Ultrafast is the canonical tier above Fast where an upstream offers one.
@@ -18,7 +20,7 @@ const (
 )
 
 // Tiers lists the canonical tiers in the order catalogs present them.
-var Tiers = []string{Fast, Ultrafast}
+var Tiers = []string{Free, Normal, Fast, Ultrafast}
 
 // bodyFields are the request body fields that carry a client tier.
 var bodyFields = []string{"service_tier", "speed"}
@@ -59,11 +61,13 @@ func FromBody(body []byte) string {
 	return ""
 }
 
-// FromServiceTier maps a service_tier value to a canonical tier: "fast" and
-// "priority" mean Fast and "ultrafast" means Ultrafast. "default", "auto",
-// "flex" and anything else mean no speed tier.
+// FromServiceTier accepts the four tier names and the OpenAI priority alias for Fast.
 func FromServiceTier(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
+	case Free:
+		return Free
+	case Normal:
+		return Normal
 	case "fast", "priority":
 		return Fast
 	case "ultrafast":
